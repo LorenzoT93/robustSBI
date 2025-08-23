@@ -1,0 +1,3418 @@
+---
+title: "Divergences including likelihood"
+author: "Lorenzo Tomaselli"
+date: "2024-10-08"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r}
+
+library(dplyr)
+library(tidyverse)
+library(ggplot2)
+library(KRLS)
+library(MASS)
+library(tidyverse)
+library(scales)
+library(np)
+
+```
+
+
+```{r}
+
+# Define functions for density ratio estimation adapted from
+# github.com/hoxo-m/densratio
+K_gaussian <- function(x, ci, sigma){
+  
+  t(sapply(1:length(x), function(i){
+    exp(-(x[i]-ci)^2/(2*sigma^2))
+    }))
+  
+}
+
+functions_LS_ratio_estimation <- function(
+    xn, xd, sigma, b=100, 
+    sample_cntr = T, 
+    sample_num = T, sample_mix = F,
+    min_center=-10, 
+    max_center=10, 
+    vec_centers = NULL, add_extr = F){
+  
+  b <- min(b, length(xn))
+  
+  if(sample_cntr){
+    if(sample_num){
+      sample_d <- xn
+    }else if(sample_mix){
+      
+      sample_d <- c(xn, xd)
+    
+    }else{
+      
+      sample_d <- xd
+    
+    }
+    
+    ci <- sample(sample_d, b)
+    
+    if(add_extr) ci <- c(min_center, ci, max_center)
+    
+  }else if(is.null(vec_centers)){
+    
+    ci <- seq(min(xn, xd, min_center,na.rm = T), 
+              max(xn, xd, max_center,na.rm = T), length.out=b)
+    
+  }else{
+    
+    ci <- vec_centers
+    
+    if(add_extr) ci <- c(
+      min_center, ci, max_center)
+    
+    b <- length(vec_centers)
+  }
+  
+  phi_n <- K_gaussian(xn, ci, sigma)
+  phi_d <- K_gaussian(xd, ci, sigma)
+  
+  return(list(
+    H = t(phi_d) %*% phi_d/length(xd),
+    h = apply(phi_n, 2, mean),
+    Xn = phi_n,
+    Xd = phi_d, 
+    ci = ci
+  ))
+}
+
+# Define likelihood function for Gaussian distribution
+likelihood_gaussian <- function(vec_x, mu, sigma){
+  n <- length(vec_x)
+  return(-n*(log(sigma*sqrt(2*pi))) - sum((vec_x-mu)^2/(2*sigma^2)))
+  
+}
+
+likelihood_gaussian_mean <- function(vec_x, theta_mu, true_sigma=1, log_term = T){
+  likl <- (
+    - sum((vec_x - theta_mu)^2)/(2*true_sigma^2) 
+    - length(vec_x)*(log(2*pi) + log(true_sigma^2))/2
+    )
+  
+  if(!log_term){
+    likl <- log(likl)
+  }
+  
+  return(likl)
+}
+
+#' Define cross MMD function, adapted from
+#'  https://github.com/sshekhar17/PermFreeMMD/blob/main/src/utils.py
+crossMMD2 <- function(x, Y, k_band=1){
+  library(rdist)
+  
+  n <- length(x)
+  m <- length(Y)
+  
+  # split the dataset into two equal parts
+  n1 <- n %/% 2 
+  m1 <- m %/% 2 
+  X1 <- x[1:n1] 
+  X2 <- x[(n1+1):(2*n1)]
+  Y1 <- Y[1:m1] 
+  Y2 <- Y[(m1+1):(2*m1)]
+  
+  # comptue the gram matrices
+  Kxx <- exp(
+    -cdist(X1, X2)^2/(sqrt(k_band)/2))
+  
+  Kyy <- exp(
+    -cdist(Y1, Y2)^2/(sqrt(k_band)/2))
+  
+  Kxy <- exp(
+    -cdist(X1, Y2)^2/(sqrt(k_band)/2))
+  
+  Kyx <- exp(
+    -cdist(Y1, X2)^2/(sqrt(k_band)/2))
+  
+  Ux = mean(Kxx) - mean(Kxy)
+  Uy = mean(Kyx) - mean(Kyy)
+  U = Ux - Uy
+  
+  term1 <- (
+    apply(Kxx, 1, mean)
+    - apply(Kxy, 1, mean) - Ux)^2
+  
+  sigX2 <- mean(term1) 
+  term2 <- (
+    apply(Kyx, 1, mean) 
+    - apply(Kyy, 1, mean) - Uy)^2
+  
+  sigY2 <- mean(term2) 
+  sig <- sqrt(sigX2/n1 + sigY2/m1)  
+  
+  # if not sig>0:
+  #     print(f'term1={term1}, term2={term2}, sigX2={sigX2}, sigY2={sigY2}')
+  #     raise Exception(f'The denominator is {sig}')
+  # obtain the statistic
+  
+  barxMMD <- U/sig 
+  
+  return(barxMMD)
+  
+}
+
+#' Define cross MMD matrix over observed samples, adapted from
+#'  https://github.com/sshekhar17/PermFreeMMD/blob/main/src/utils.py
+crossMMD2_matrix <- function(x, Y, k_band=1){
+  library(rdist)
+  
+  n <- length(x)
+  m <- length(Y)
+  
+  # split the dataset into two equal parts
+  n1 <- n %/% 2 
+  m1 <- m %/% 2 
+  X1 <- x[1:n1] 
+  X2 <- x[(n1+1):(2*n1)]
+  Y1 <- Y[1:m1] 
+  Y2 <- Y[(m1+1):(2*m1)]
+  
+  # comptue the gram matrices
+  Kxx <- exp(
+    -cdist(X1, X2)^2/(sqrt(k_band)/2))
+  
+  Kyy <- exp(
+    -cdist(Y1, Y2)^2/(sqrt(k_band)/2))
+  
+  Kxy <- exp(
+    -cdist(X1, Y2)^2/(sqrt(k_band)/2))
+  
+  Kyx <- exp(
+    -cdist(Y1, X2)^2/(sqrt(k_band)/2))
+  
+  Ux = mean(Kxx) - mean(Kxy)
+  Uy = mean(Kyx) - mean(Kyy)
+  
+  U_mat = (
+    (apply(Kxx, 1, mean)
+     - apply(Kxy, 1, mean))
+    -(apply(Kyx, 1, mean) 
+      - apply(Kyy, 1, mean)))
+  
+  term1 <- (
+    apply(Kxx, 1, mean) 
+    - apply(Kxy, 1, mean) - Ux)^2
+  
+  sigX2 <- mean(term1) 
+  term2 <- (
+    apply(Kyx, 1, mean) 
+    - apply(Kyy, 1, mean) - Uy)^2
+  
+  sigY2 <- mean(term2) 
+  sig <- sqrt(sigX2/n1 + sigY2/m1)  
+  
+  # if not sig>0:
+  #     print(f'term1={term1}, term2={term2}, sigX2={sigX2}, sigY2={sigY2}')
+  #     raise Exception(f'The denominator is {sig}')
+  # obtain the statistic
+  
+  barxMMD <- c(U_mat/sig)
+  
+  return(barxMMD)
+  
+}
+
+```
+
+# Gaus. Location
+## Generate data
+
+```{r}
+
+# Observed data
+set.seed(123)
+n_rep <- 100
+
+delta_weight <- 0.01
+
+alpha_lev <- 0.05
+n <- 2000
+
+true_mu <- true_theta <- 2.5
+true_sigma <- 1
+
+set.seed(1010)
+
+seq_theta <- seq(2.1, 2.8, length.out=50)
+theta_vec <- seq_theta
+n_t <- length(theta_vec)
+
+# Observed data
+mat_Y_obs <- sapply(1:n_rep, function(i){
+  rnorm(n, true_mu, true_sigma)})
+Z_model <- rnorm(n, mean=0, sd=1)
+
+# Model data
+list_X <- lapply(1:n_rep, function(r){
+ t(sapply(1:n_t, function(i){
+   Z_model*true_sigma + theta_vec[i]
+   }))
+})
+
+```
+
+## Likelihood
+### Asymptotic CS
+
+```{r}
+
+arr_true_likelihood_Y <- t(sapply(
+  1:n_rep, function(r){
+    sapply(1:length(seq_theta), function(s){
+      likelihood_gaussian_mean(
+        mat_Y_obs[,r], theta_mu=seq_theta[s],
+        true_sigma=true_sigma
+      )
+    })
+  }))
+
+arr_CI_loglik <- t(sapply(
+  1:n_rep, function(r){
+    ci <- seq_theta[(arr_true_likelihood_Y[r,] 
+           >= max(arr_true_likelihood_Y[r,]) - qchisq(1-alpha_lev, df=1)/2)]
+    c(min(ci), max(ci))
+    })
+  )
+
+arr_CI_length_loglik <- arr_CI_loglik[,2]-arr_CI_loglik[,1]
+
+## Plot summary statistics (uncomment following)
+# mean(arr_CI_length_loglik)
+# mean(true_theta >= arr_CI_loglik[,1] & true_theta <= arr_CI_loglik[,2])
+
+## Plot results for one sample of observed data (uncomment following)
+# i <- 35
+# plot(seq_theta, arr_true_likelihood_Y[i,], 
+#      type='b', cex=.25)
+# segments(x0=arr_CI_loglik[i,1],
+#          x1=arr_CI_loglik[i,2],
+#          y0=max(arr_true_likelihood_Y[i,]))
+# abline(v=true_theta)
+
+```
+
+## Discrepancy-based approach
+
+```{r}
+
+set.seed(123)
+
+cv_d <- true_sigma*1.5
+trim_value <- 2
+
+n_g <- 5000
+n_t <- length(seq_theta)
+ntrain <- 5000
+
+list_X_g_train <- lapply(1:n_rep, function(r){
+  rnorm(
+    ntrain, mean = mean(seq_theta),
+    sd=cv_d)
+})
+
+list_Y_theta_train <- lapply(
+  1:n_rep, function(r){
+    
+    Z_train <- rnorm(ntrain)
+
+    sapply(
+      1:n_t, function(i){
+        Z_train*true_sigma + seq_theta[i]
+      })
+  }
+)
+
+min_x <- min(sapply(list_Y_theta_train, function(i) min(i)))
+max_x <- max(sapply(list_Y_theta_train, function(i) max(i)))
+
+min_center <- min_x*0.75
+max_center <- max_x*1.25 
+
+set.seed(1234)
+
+mu_g <- mean(seq_theta)
+sd_g <- cv_d
+
+list_X_g <- lapply(1:n_rep, function(r){
+  rnorm(n_g, mean=mu_g,sd=sd_g)
+})
+
+```
+
+### CV procedure to select density ratio estimator hyperparameters
+
+```{r}
+# CV procedure adapted from github.com/hoxo-m/densratio
+
+# hyperparameters for density ratio estimation
+sigma_vals <- c(
+  .05, .075,
+  .1, .25, .3, .5, .75, 
+  1, 2, 5)
+lambda_vals <- c(
+  10^seq(-3, 1), 5*10^seq(-3, 1))
+
+b_vals <- c(10, 15, 25, 30, 50) 
+
+# Sample sizes
+n_m <- 5000
+
+nd <- n_m %/% 5
+nn <- n_m %/% 5
+
+cv_sd <- true_sigma
+obs_Y <- mat_Y_obs[,1]
+x_n <- sample(obs_Y, nn, replace = T)
+  
+x_d <- rnorm(
+  nd, mean = mean(seq_theta),
+  sd = cv_d)
+
+# CV procedure
+arr_val_LOOCV <- array(
+  dim=c(length(sigma_vals), 
+        length(lambda_vals), 
+        length(b_vals)))
+
+for(ib in 1:length(b_vals)){
+  b <- b_vals[ib]
+  print(b)
+  
+  for(j in 1:length(lambda_vals)){
+    for(k in 1:length(sigma_vals)){
+      
+      list_res_LOOC <- functions_LS_ratio_estimation(
+        x_n, x_d, sigma_vals[k], b=b, 
+        sample_cntr = F, 
+        min_center=min_center,
+        max_center=max_center
+        )
+        
+      lambda <- lambda_vals[j]
+      h <- list_res_LOOC$h
+      H <- list_res_LOOC$H
+      Xd <- t(list_res_LOOC$Xd)
+      Xn <- t(list_res_LOOC$Xn)
+      
+      hat_B <- H + lambda*(nd-1)/nd * diag(1, b)
+      hat_Bm1 <- solve(hat_B)
+      hat_B0 <- (
+        hat_Bm1 %*% h %*% t(rep(1, nn))
+        + hat_Bm1 %*% Xd %*% diag(
+          c((t(h) %*% hat_Bm1 %*% Xd)/(
+            nd*t(rep(1,nn))-t(rep(1,b))%*%(Xd*(hat_Bm1 %*% Xd))))))
+      
+      hat_B1 <- (
+        hat_Bm1 %*% Xn
+        + hat_Bm1 %*% Xd %*% diag(
+          c((t(rep(1, b)) %*% (Xn * (hat_Bm1 %*% Xd)))/(
+            nd*t(rep(1,nn))-t(rep(1,b))%*%(Xd*(hat_Bm1 %*% Xd))))))
+      
+      hat_B2 <- (nd-1)/(nd*(nn-1))*(nn*hat_B0 - hat_B1)
+      hat_B2[hat_B2 < 0] <- 0
+      
+      wd <- t(t(rep(1,b))%*%(Xd*hat_B2))
+      wn <- t(t(rep(1,b))%*%(Xn*hat_B2))
+      
+      arr_val_LOOCV[k,j, ib] <- t(wd)%*%wd/(2*nd) - t(rep(1,nn))%*%wn/nn
+      
+    }
+  }
+}
+
+idx_min_LOOCV <- which(arr_val_LOOCV == min(arr_val_LOOCV), arr.ind=TRUE) 
+hat_sigma <- sigma_vals[idx_min_LOOCV[1]]
+hat_lambda <- lambda_vals[idx_min_LOOCV[2]]
+hat_b <- b <- b_vals[idx_min_LOOCV[3]]
+
+list_vals <- functions_LS_ratio_estimation(
+  x_n, x_d, sigma=hat_sigma, b=b)
+
+hat_beta_mat <- c(
+  solve(list_vals$H + hat_lambda*diag(rep(1, b))) %*% list_vals$h)
+
+hat_beta_mat[hat_beta_mat < 0] <- 0 
+
+## Plot example result (uncomment the following)
+# xaxis <- seq(-1, 6, .1)
+# 
+# hat_r <- K_gaussian(
+#   xaxis, list_vals$ci, hat_sigma
+#   ) %*% hat_beta_mat
+# 
+# plot(xaxis, hat_r, lwd=2, 
+#      type='l', xlab='x', ylab='r(x)')
+# lines(
+#   xaxis, dnorm(xaxis, true_mu, sd=cv_sd)/dnorm(
+#   xaxis, mean = mean(seq_theta), sd = cv_d),
+#       col='red', lwd = 2)
+# legend('bottomright', 
+#        legend = c(bquote(hat(r)(x)),
+#                   bquote(r(x))),
+#        col=c('black', 'red'), lwd= 2)
+
+```
+
+### MHDE
+#### Asymptotic confidence sets
+
+```{r}
+
+set.seed(1234)
+
+# Estimate terms of the density ratio data/g
+arr_terms_r <- array(dim=c(n_rep, b))
+arr_centers_r <- array(dim=c(n_rep, b))   
+
+for(i in 1:n_rep){
+  X_g_train <- list_X_g_train[[i]]
+  
+  list_vals_1 <- functions_LS_ratio_estimation(
+    mat_Y_obs[,i], X_g_train, 
+    sigma=hat_sigma, b=b, sample_cntr=F, 
+    min_center = min_center, max_center = max_center)
+  
+  hat_beta_mat_1 <- c(
+    solve(list_vals_1$H + hat_lambda*diag(
+      rep(1, b))) %*% list_vals_1$h)
+  
+  hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+  
+  arr_terms_r[i,] <- hat_beta_mat_1
+  
+  arr_centers_r[i,] <- list_vals_1$ci
+  
+}
+
+arr_terms_s <- array(dim=c(n_rep, n_t, b))
+arr_centers_s <- array(dim=c(n_rep, n_t, b))   
+
+for(r in 1:n_rep){
+  
+  X_g_train <- list_X_g_train[[r]]
+  Y_theta_train <- list_Y_theta_train[[r]]
+  
+  for(i in 1:n_t){
+      
+    list_vals_1 <- functions_LS_ratio_estimation(
+      Y_theta_train[,i], X_g_train, 
+      sigma=hat_sigma, b=b, sample_cntr=F, 
+      min_center = min_center, max_center = max_center)
+    
+    hat_beta_mat_1 <- c(
+      solve(list_vals_1$H + hat_lambda*diag(rep(1, b))) %*% list_vals_1$h)
+    
+    hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+    
+    arr_terms_s[r, i,] <- hat_beta_mat_1
+    
+    arr_centers_s[r, i,] <- list_vals_1$ci
+    
+  }
+}
+
+```
+
+
+```{r}
+
+# set.seed(123)
+#' degrees of freedom of the splines for estimation of first and second 
+#' derivatives for the sandwich estimator
+df_sm <- 4
+
+nd <- n
+nn <- n
+
+arr_coverage_MHDE <- array(dim=c(n_rep))
+arr_CI_length_MHDE <- array(dim=c(n_rep))
+arr_curve_MHDE <- array(dim=c(n_rep, n_t)) 
+arr_CI_MHDE <- array(dim=c(n_rep, 2)) 
+
+
+for(r in 1:n_rep){
+  
+  if(r%%10==0) print(r)
+  
+  Y_theta_sim <- t(list_X[[r]])
+  obs_Y <- mat_Y_obs[, r]
+  X_g <- list_X_g[[r]]
+  
+  arr_terms_theta <- array(dim=c(n_t, b))
+  arr_centers_theta <- array(dim=c(n_t, b)) 
+  
+  arr_terms_obs <- array(dim=c(b))
+  arr_centers_obs <- array(dim=c(b))   
+  
+  for(i in 1:n_t){
+    
+    list_vals_1 <- functions_LS_ratio_estimation(
+      Y_theta_sim[,i], X_g, 
+      sigma=hat_sigma, b=b, 
+        sample_cntr = F, 
+        min_center=min_center,
+        max_center=max_center
+      )
+  
+    hat_beta_mat_1 <- c(
+      solve(
+        list_vals_1$H + hat_lambda*diag(
+          rep(1, b))) %*% list_vals_1$h)
+    
+    hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+    arr_terms_theta[i,] <- hat_beta_mat_1
+    arr_centers_theta[i,] <- list_vals_1$ci
+  }
+  
+  list_vals_2 <- functions_LS_ratio_estimation(
+    obs_Y, X_g, 
+    sigma=hat_sigma, b=b, 
+        sample_cntr = F, 
+        min_center=min_center,
+        max_center=max_center)
+  
+  hat_beta_mat_2 <- c(
+    solve(
+      list_vals_2$H + hat_lambda*diag(
+        rep(1, b))) %*% list_vals_2$h)
+  
+  hat_beta_mat_2[hat_beta_mat_2 < 0] <- 0
+  arr_terms_obs <- hat_beta_mat_2
+  arr_centers_obs <- list_vals_2$ci
+  
+  psi_mat <- array(dim = c(n, n_t))
+  psi_curve <- array(dim = c(n_t))
+  hat_s_theta <- array(
+    dim=dim(Y_theta_sim))
+  
+  hat_s_theta_obs <- array(
+    dim=c(n, n_t))
+  
+  hat_r_theta <- array(
+    dim=dim(Y_theta_sim))
+  
+  hat_r <- sqrt(
+    K_gaussian(obs_Y, arr_centers_obs,
+               hat_sigma
+               ) %*% arr_terms_obs)
+  
+  for(i in 1:n_t){
+    
+    hat_s_theta[,i] <- sqrt(
+      (K_gaussian(Y_theta_sim[,i],
+                  arr_centers_theta[i,],
+                  hat_sigma
+                  ) %*% arr_terms_theta[i,]))
+    
+    hat_s_theta_obs[,i] <- sqrt(
+      (K_gaussian(obs_Y,
+                  arr_centers_theta[i,],
+                  hat_sigma
+                  ) %*% arr_terms_theta[i,]))
+    
+    hat_r_theta[,i] <- sqrt(
+      K_gaussian(
+        Y_theta_sim[,i], arr_centers_obs,
+        hat_sigma) %*% arr_terms_obs)
+    
+    t_1_trim <- hat_r_theta[,i]/hat_s_theta[,i]
+    t_1_trim[c(hat_s_theta[,i])*dnorm(Y_theta_sim[,i], mu_g ,sd_g) < .01] <- .0
+    
+    t_2_trim <- hat_s_theta_obs[,i]/hat_r
+    t_2_trim[c(hat_r)*dnorm(obs_Y, mu_g ,sd_g) < .01] <- .0
+     
+    psi_mat[,i] <- (
+      t_1_trim[1:n] + t_2_trim)
+    
+    psi_curve[i] <- (
+      mean(t_1_trim)/2 + mean(t_2_trim)/2)
+    
+  }
+  
+  
+  arr_curve_MHDE[r,] <- 2-2*psi_curve
+  
+  psi_der <- sapply(1:n, function(i){
+    fun_spline <- smooth.spline(
+      seq_theta, psi_mat[i,], df = df_sm) 
+    d1 <- predict(fun_spline, deriv = 1)$y
+    d2 <- predict(fun_spline, deriv = 2)$y
+    c(d1, d2)
+  })
+  
+  der_ratio <- sqrt((apply(psi_der[1:n_t,]^2, 1, sum)/apply(psi_der[(n_t+1):(2*n_t),], 1, sum)^2))
+  
+  sigma_hat_sqr <- apply(
+    psi_der[1:n_t,]^2, 1, sum)/apply(
+      psi_der[(n_t+1):(2*n_t),], 1, sum)^2
+  
+  hat_theta_hellinger <- seq_theta[which.max(psi_curve)]
+  
+  ci_alpha <- hat_theta_hellinger + qnorm(1-alpha_lev/2)*c(-1,1)*der_ratio[
+    which.min(abs(seq_theta-hat_theta_hellinger))]
+  
+  arr_coverage_MHDE[r] <-  (ci_alpha[1] <= true_theta) & (ci_alpha[2] >= true_theta)
+  arr_CI_length_MHDE[r] <- diff(ci_alpha)
+  
+  arr_CI_MHDE[r,1] <- ci_alpha[1] 
+  arr_CI_MHDE[r,2] <- ci_alpha[2] 
+  
+}
+
+## Plot some examples of CS
+# for(i in 1:20){
+#   plot(seq_theta, arr_curve_MHDE[i,],
+#      type='b')
+#   segments(x0=arr_CI_MHDE[i,1],
+#            x1=arr_CI_MHDE[i,2],
+#            y0=min(arr_curve_MHDE[i,]))
+#   abline(v=true_theta)
+#   abline(h=0, col='gray')
+# }
+
+## Print summary statistics of CS
+#mean(arr_CI_length_MHDE)
+#mean(arr_coverage_MHDE)
+
+```
+
+#### Relative fit
+
+```{r, warning=F}
+
+# set.seed(1234)
+
+arr_CI_RUI_MHDE <- array(dim=c(n_rep, 2))
+arr_curve_RUI_MHDE <- array(dim=c(n_rep, n_t))
+
+for(r in 1:n_rep){
+   
+  if(r%%10==0) print(r)
+  
+  Y_theta_sim_0 <- t(list_X[[r]])[
+    1:(n%/%2),]
+  Y_theta_sim_1 <- t(
+    list_X[[r]])[(n%/%2+1):n,]
+  
+  Y0 <- mat_Y_obs[1:(n%/%2), r]
+  Y1 <- mat_Y_obs[(n%/%2+1):n, r]
+  
+  X_g_0 <- list_X_g[[r]][1:(n%/%2)]
+  X_g_1 <- list_X_g[[r]][(n%/%2+1):n]
+  
+  arr_terms_theta_0 <- array(dim=c(n_t, b))
+  arr_centers_theta_0 <- array(dim=c(n_t, b)) 
+  
+  for(i in 1:n_t){
+    
+    list_vals_1 <- functions_LS_ratio_estimation(
+      Y_theta_sim_0[,i], X_g_0, 
+      sigma=hat_sigma, b=b, 
+      sample_cntr = F, 
+      min_center = min_center, 
+      max_center = max_center
+      )
+  
+    hat_beta_mat_1 <- c(
+      solve(
+        list_vals_1$H + hat_lambda*diag(
+          rep(1, b))) %*% list_vals_1$h)
+    
+    hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+    arr_terms_theta_0[i,] <- hat_beta_mat_1
+    arr_centers_theta_0[i,] <- list_vals_1$ci
+  }
+  
+  list_vals_2 <- functions_LS_ratio_estimation(
+    Y0, X_g_0, 
+    sigma=hat_sigma, b=b, 
+    sample_cntr = F, 
+    min_center = min_center, 
+    max_center = max_center)
+  
+  hat_beta_mat_2 <- c(
+    solve(
+      list_vals_2$H + hat_lambda*diag(
+        rep(1, b))) %*% list_vals_2$h)
+  
+  hat_beta_mat_2[hat_beta_mat_2 < 0] <- 0
+  arr_terms_obs_0 <- hat_beta_mat_2
+  arr_centers_obs_0 <- list_vals_2$ci
+  
+  arr_terms_theta_1 <- array(dim=c(n_t, b))
+  arr_centers_theta_1 <- array(dim=c(n_t, b)) 
+  
+  for(i in 1:n_t){
+    
+    list_vals_1 <- functions_LS_ratio_estimation(
+      Y_theta_sim_1[,i], X_g_1, 
+      sigma=hat_sigma, b=b, 
+      sample_cntr = F, 
+      min_center = min_center, 
+      max_center = max_center
+      )
+  
+    hat_beta_mat_1 <- c(
+      solve(
+        list_vals_1$H + hat_lambda*diag(
+          rep(1, b))) %*% list_vals_1$h)
+    
+    hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+    arr_terms_theta_1[i,] <- hat_beta_mat_1
+    arr_centers_theta_1[i,] <- list_vals_1$ci
+  }
+  
+  list_vals_2 <- functions_LS_ratio_estimation(
+    Y1, X_g_1, 
+    sigma=hat_sigma, b=b, 
+    sample_cntr = F, 
+    min_center = min_center, 
+    max_center = max_center)
+  
+  hat_beta_mat_2 <- c(
+    solve(
+      list_vals_2$H + hat_lambda*diag(
+        rep(1, b))) %*% list_vals_2$h)
+  
+  hat_beta_mat_2[hat_beta_mat_2 < 0] <- 0
+  arr_terms_obs_1 <- hat_beta_mat_2
+  arr_centers_obs_1 <- list_vals_2$ci
+  
+  mhde_mat0 <- array(dim = c(n%/%2, n_t))
+  mhde_curve_0 <- array(dim = c(n_t))
+  mhde_t1_mat0 <- array(
+    dim=c(n%/%2, n_t))
+  mhde_t2_mat0 <- array(
+    dim=c(n%/%2, n_t))
+  
+  hat_s_theta_0 <- array(
+    dim=dim(Y_theta_sim_0))
+  
+  hat_s_theta_obs_0 <- array(
+    dim=c(n%/%2, n_t))
+  
+  hat_r_theta_0 <- array(
+    dim=dim(Y_theta_sim_0))
+  
+  hat_r_0 <- sqrt(
+    K_gaussian(Y0, arr_centers_obs_0,
+               hat_sigma
+               ) %*% arr_terms_obs_0)
+  
+  for(i in 1:n_t){
+    
+    hat_s_theta_0[,i] <- sqrt(
+      (K_gaussian(Y_theta_sim_0[,i],
+                  arr_centers_theta_0[i,],
+                  hat_sigma
+                  ) %*% arr_terms_theta_0[i,]))
+    
+    hat_s_theta_obs_0[,i] <- sqrt(
+      (K_gaussian(Y0,
+                  arr_centers_theta_0[i,],
+                  hat_sigma
+                  ) %*% arr_terms_theta_0[i,]))
+    
+    hat_r_theta_0[,i] <- sqrt(
+      K_gaussian(
+        Y_theta_sim_0[,i], arr_centers_obs_0,
+        hat_sigma) %*% arr_terms_obs_0)
+  
+    t1 <- hat_s_theta_obs_0[,i]/hat_r_0
+    t1[c(hat_r_0)*dnorm(Y0, mu_g ,sd_g) < .01] <- .0
+    
+    t2 <-  (
+      hat_r_theta_0[,i]/hat_s_theta_0[,i])
+    t2[c(hat_s_theta_0[,i])*dnorm(Y_theta_sim_0[,i], mu_g ,sd_g) < .01] <- .0
+    
+    mhde_t1_mat0[,i] <- t1
+    mhde_t2_mat0[,i] <- t2
+    
+    mhde_mat0[,i] <- 2-2*(
+      t1/2 + t2[1:(n%/%2)]/2)
+    
+    mhde_curve_0[i] <- 2-2*(
+      mean(t1/2)+ mean(t2/2))
+  }
+  
+  arr_curve_RUI_MHDE[r,] <- mhde_curve_0
+  
+  mhde_curve1 <- array(dim = c(n_t))
+    
+  hat_s_theta_1 <- array(
+    dim=dim(Y_theta_sim_1))
+  
+  hat_s_theta_obs_1 <- array(
+    dim=c(n%/%2, n_t))
+  
+  hat_r_theta_1 <- array(
+    dim=dim(Y_theta_sim_1))
+  
+  hat_r_1 <- sqrt(
+    K_gaussian(Y1, arr_centers_obs_1,
+               hat_sigma
+               ) %*% arr_terms_obs_1)
+  
+  for(i in 1:n_t){
+    
+    hat_s_theta_1[,i] <- sqrt(
+      (K_gaussian(Y_theta_sim_1[,i],
+                  arr_centers_theta_1[i,],
+                  hat_sigma
+                  ) %*% arr_terms_theta_1[i,]))
+    
+    hat_s_theta_obs_1[,i] <- sqrt(
+      (K_gaussian(Y1,
+                  arr_centers_theta_1[i,],
+                  hat_sigma
+                  ) %*% arr_terms_theta_1[i,]))
+    
+    hat_r_theta_1[,i] <- sqrt(
+      K_gaussian(
+        Y_theta_sim_1[,i], arr_centers_obs_1,
+        hat_sigma) %*% arr_terms_obs_1)
+  
+    t1_1 <- hat_s_theta_obs_1[,i]/hat_r_1
+    t1_1[c(hat_r_1)*dnorm(Y1, mu_g ,sd_g) < .01] <- .0
+    
+    t2_1 <- hat_r_theta_1[,i]/hat_s_theta_1[,i]
+    t2_1[c(hat_s_theta_1[,i])*dnorm(Y_theta_sim_1[,i], mu_g ,sd_g) < .01] <- .0
+    
+    mhde_curve1[i] <- 2-2*(
+      mean(t1_1)/2 + mean(t2_1)/2)
+    
+  }
+  
+  idx_MLE <- which.min(mhde_curve1)
+  
+  U_i <- -sweep(
+    mhde_t1_mat0, 1, mhde_t1_mat0[,idx_MLE], '-')  
+  
+  V_i <- -sweep(
+    mhde_t2_mat0, 1, mhde_t2_mat0[,idx_MLE], '-')  
+  
+  T_i <- (
+    U_i + V_i + delta_weight*array(
+      rnorm(prod(dim(U_i))),
+      dim=dim(U_i))
+  )
+  
+  T_bar <- apply(T_i, 2, mean)
+  
+  hat_s2_p_delta <- apply(
+    sweep(T_i, 2, T_bar, '-')^2,
+    2, mean)
+
+  bool_cs <- T_bar < qnorm(1-alpha_lev)*sqrt(hat_s2_p_delta/(n%/%2))
+  
+  hat_theta <- seq_theta[
+    which.min(arr_curve_RUI_MHDE[r,])]
+  
+  arr_CI_RUI_MHDE[r,] <- c(
+    min(seq_theta[bool_cs]),
+    max(seq_theta[bool_cs]))
+}
+
+arr_coverage_RUI_MHDE <- sapply(
+  1:n_rep, function(r){
+    ((true_mu >= arr_CI_RUI_MHDE[r,1]) 
+     & (true_mu <= arr_CI_RUI_MHDE[r,2]))
+  })
+
+arr_CI_length_RUI_MHDE <- (
+  arr_CI_RUI_MHDE[,2]-arr_CI_RUI_MHDE[,1])
+
+
+## Plot some examples of CS
+# for(i in 1:20){
+#   plot(seq_theta, arr_curve_RUI_MHDE[i,], type='b')
+#   segments(x0=arr_CI_RUI_MHDE[i,1],
+#            x1=arr_CI_RUI_MHDE[i,2],
+#            y0=min(arr_curve_RUI_MHDE[i,]))
+#   abline(v=true_theta)
+#   abline(h=0, col='gray')
+# }
+
+
+# idx <- i <- 4
+# plot(seq_theta, 
+#      arr_curve_RUI_MHDE[idx,],
+#      type='b')
+# segments(x0=arr_CI_RUI_MHDE[idx,1], 
+#          x1=arr_CI_RUI_MHDE[idx,2], 
+#          y0=min(arr_curve_RUI_MHDE[idx,]))
+# abline(v=true_theta)
+# 
+# 
+# par(mfrow=c(2,1), mar=c(4, 4, 2, 0))
+# plot(seq_theta, arr_true_likelihood_Y[i,], 
+#      type='b', cex=.25, ylab = "log-likelihood", 
+#      xaxt='s', xlab = "")
+# plot(seq_theta, -(arr_curve_MHDE[i,]), col='blue', 
+#      ylab = "MHDE", xlab=bquote(theta))
+
+
+## Print RUI CS summary statistics
+# mean(arr_CI_length_RUI_MHDE, na.rm=T)
+# mean(arr_coverage_RUI_MHDE, na.rm=T)
+
+```
+
+
+### MDPD
+
+#### Asymptotic CS
+
+```{r}
+## Use (from previous cv step) hyperparameters for density ratio estimation
+hat_b_obs <- hat_b
+hat_lambda_obs <- hat_lambda
+hat_sigma_obs <- hat_sigma_model <- hat_sigma
+
+```
+
+
+```{r}
+
+set.seed(1234)
+
+df_sm <- 4
+
+arr_terms <- array(dim=c(n_rep, n_t, b))
+arr_centers <- array(dim=c(n_rep, n_t, b))   
+for(r in 1:n_rep){
+  
+  Y_theta_train <- list_Y_theta_train[[r]]
+  X_g_train <- list_X_g_train[[r]]  
+  
+  for(i in 1:n_t){
+    
+    list_vals_1 <- functions_LS_ratio_estimation(
+      Y_theta_train[,i], X_g_train,
+      sigma=hat_sigma, b=b, sample_cntr = F, 
+      min_center = min_center, max_center = max_center)
+    
+    hat_beta_mat_1 <- c(
+      solve(list_vals_1$H + hat_lambda*diag(rep(1, b))) %*% list_vals_1$h)
+    
+    hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+    
+    arr_terms[r, i,] <- hat_beta_mat_1
+    
+    arr_centers[r, i,] <- list_vals_1$ci
+    
+  }
+}
+```
+
+
+```{r}
+
+gamma_val <- 1
+
+arr_CI_MDPD <- array(dim=c(n_rep, 2))
+arr_curve_MDPD <- array(
+  dim=c(n_rep, n_t))
+arr_coverage_MDPD <- array(
+  dim=c(n_rep))
+
+for(r in 1:n_rep){
+  
+  if(r%%10==0) print(r)
+  
+  obs_Y <- mat_Y_obs[,r]
+  Y_theta_sim <- t(list_X[[r]])
+  X_g_train <- list_X_g_train[[r]]
+  
+  list_vals_2 <- functions_LS_ratio_estimation(
+    obs_Y, X_g_train, 
+    sigma=hat_sigma, b=b, 
+        sample_cntr = F, 
+        min_center=min_center,
+        max_center=max_center)
+  
+  hat_beta_mat_2 <- c(
+    solve(
+      list_vals_2$H + hat_lambda*diag(
+        rep(1, b))) %*% list_vals_2$h)
+  
+  hat_beta_mat_2[hat_beta_mat_2 < 0] <- 0
+  arr_terms_obs <- hat_beta_mat_2
+  arr_centers_obs <- list_vals_2$ci
+  
+  mdpd_mat <- array(dim = c(n, n_t))
+  mdpd_curve <- numeric(n_t) 
+  
+  for(i in 1:n_t){
+    
+    t1 <- (1+gamma_val)*(((
+      K_gaussian(
+        Y_theta_sim[,i], 
+        arr_centers[r, i,], hat_sigma_model
+        ) %*% arr_terms[r, i,]
+      )*dnorm(
+        Y_theta_sim[,i], mu_g, sd_g))^gamma_val)
+      
+    t2 <- -gamma_val*(1+1/gamma_val)*((
+      K_gaussian(
+        Y_theta_sim[,i], 
+        arr_centers[r, i,], hat_sigma_model
+        ) %*% arr_terms[r, i,]
+      )^(gamma_val-1))*(K_gaussian(
+        Y_theta_sim[,i], 
+        arr_centers_obs, hat_sigma_model
+        ) %*% arr_terms_obs)*(
+          dnorm(
+            Y_theta_sim[,i], mu_g, sd_g)^gamma_val)
+    
+    t3 <- -(1+1/gamma_val)*(
+      ((
+        K_gaussian(obs_Y, 
+        arr_centers[r, i,], hat_sigma_model
+        ) %*% arr_terms[r, i,]
+      )*dnorm(obs_Y, mu_g, sd_g))^gamma_val)
+    
+    t4 <- -gamma_val*(
+      (dnorm(X_g, mu_g, sd_g)^gamma_val)*((
+        K_gaussian(
+          X_g, arr_centers[r, i,], hat_sigma_model
+          ) %*% arr_terms[r, i,]
+        )^(gamma_val+1)))
+    
+    t5 <- +gamma_val*(1+1/gamma_val)*(
+      (K_gaussian(
+        X_g, 
+        arr_centers_obs, hat_sigma_model
+        ) %*% arr_terms_obs)*((
+          K_gaussian(
+            X_g, arr_centers[r, i,], 
+            hat_sigma_model
+            ) %*% arr_terms[r, i,])^gamma_val)*(
+              dnorm(X_g, mu_g, sd_g)^gamma_val))
+    
+    mdpd_curve[i] <- (
+      mean(t1) + mean(t2) + mean(t3)
+      + mean(t4) + mean(t5)
+      )
+    
+    mdpd_mat[,i] <- (
+      t1[1:n] + t2[1:n] + t3[1:n] + t4[1:n] + t5[1:n]
+    )
+      
+  }
+  
+  arr_curve_MDPD[r,] <- mdpd_curve
+  
+  mdpd_der <- sapply(1:n, function(i){
+    fun_spline <- smooth.spline(
+      seq_theta, mdpd_mat[i,], df = df_sm)
+    d1 <- predict(fun_spline, deriv = 1)$y
+    d2 <- predict(fun_spline, deriv = 2)$y
+    c(d1, d2)
+  })
+  
+  der_ratio <- sqrt(
+    (apply(mdpd_der[1:n_t,]^2, 1, sum,
+           na.rm=T)/apply(
+             mdpd_der[(n_t+1):(2*n_t),], 1, sum, na.rm=T)^2))
+  
+  sigma_hat_sqr <- apply(
+    mdpd_der[1:n_t,]^2, 1, sum, na.rm=T)/apply(
+      mdpd_der[(n_t+1):(2*n_t),], 1, sum, na.rm=T)^2
+  
+  hat_theta_mdpd <- seq_theta[which.min(mdpd_curve)]
+  
+  ci_alpha <- hat_theta_mdpd + qnorm(p = (1-alpha_lev/2))*c(-1,1)*der_ratio[
+    which.min(abs(seq_theta-hat_theta_mdpd))]
+  
+  arr_CI_MDPD [r,1] <- min(ci_alpha)
+  arr_CI_MDPD [r,2] <- max(ci_alpha)
+  
+  arr_coverage_MDPD[r] <- (
+    (true_theta >= arr_CI_MDPD [r,1]) 
+    & (true_theta <= arr_CI_MDPD [r,2]))
+  
+}
+
+arr_CI_length_MDPD <- (arr_CI_MDPD[,2] - arr_CI_MDPD[,1])
+
+
+## Plot examples of CS
+# idx <- 10
+# plot(seq_theta, 
+#      arr_curve_MDPD[idx,],
+#      type='b')
+# segments(x0=arr_CI_MDPD[idx,1], 
+#          x1=arr_CI_MDPD[idx,2], 
+#          y0=min(arr_curve_MDPD[idx,]))
+# abline(v=true_theta)
+
+##  Print CS summary statistics
+# mean(arr_CI_length_MDPD)
+# mean(arr_coverage_MDPD)
+
+```
+
+#### Relative fit
+
+```{r}
+
+arr_CI_RUI_MDPD <- array(dim=c(n_rep, 2))
+arr_curve_RUI_MDPD <- array(dim=c(n_rep, n_t))
+
+for(r in 1:n_rep){
+  
+  if(r%%10 == 0) print(r)
+  
+  ix_0 <- 1:(n%/%2)
+  ix_1 <- (n%/%2+1):n
+
+  obs_Y <- mat_Y_obs[,r]
+  Y_theta_sim <- t(list_X[[r]])
+  X_g_train <- list_X_g_train[[r]]
+  X_g <- list_X_g[[r]]
+  
+  list_vals_2 <- functions_LS_ratio_estimation(
+    obs_Y, X_g_train, 
+    sigma=hat_sigma_obs, 
+    b=hat_b_obs, 
+    sample_cntr = F, 
+    min_center = min_center,
+    max_center = max_center)
+  
+  hat_beta_mat_2 <- c(
+    solve(
+      list_vals_2$H + hat_lambda_obs*diag(
+        rep(1, hat_b_obs))) %*% list_vals_2$h)
+  
+  hat_beta_mat_2[hat_beta_mat_2 < 0] <- 0
+  
+  arr_terms_obs <- hat_beta_mat_2
+  arr_centers_obs <- list_vals_2$ci
+
+  mat_0 <- array(dim=c(n%/%2, n_t))
+  arr_1 <- array(dim=n_t)
+  
+  for(i in 1:n_t){
+    
+    t1 <- (1+gamma_val)*(((
+      K_gaussian(
+        Y_theta_sim[,i], 
+        arr_centers[r, i,], hat_sigma
+        ) %*% arr_terms[r, i,]
+      )*dnorm(
+        Y_theta_sim[,i], 
+        mu_g, sd_g))^gamma_val)
+      
+    t2 <- -gamma_val*(1+1/gamma_val)*((
+      K_gaussian(
+        Y_theta_sim[,i], 
+        arr_centers[r, i,], hat_sigma
+        ) %*% arr_terms[r, i,]
+      )^(gamma_val-1))*(K_gaussian(
+        Y_theta_sim[,i], 
+        arr_centers_obs, hat_sigma
+        ) %*% arr_terms_obs)*(
+          dnorm(
+            Y_theta_sim[,i], 
+            mu_g, sd_g)^gamma_val)
+    
+    t3 <- -(1+1/gamma_val)*(
+      ((
+        K_gaussian(obs_Y, 
+        arr_centers[r, i,], hat_sigma
+        ) %*% arr_terms[r, i,]
+      )*dnorm(obs_Y, mu_g, sd_g))^gamma_val)
+    
+    t4 <- -gamma_val*(
+      (dnorm(X_g, mu_g, sd_g)^gamma_val)*((
+        K_gaussian(
+          X_g, arr_centers[r, i,], hat_sigma
+          ) %*% arr_terms[r, i,]
+        )^(gamma_val+1)))
+    
+    t5 <- +gamma_val*(1+1/gamma_val)*(
+      (K_gaussian(
+        X_g, 
+        arr_centers_obs, hat_sigma
+        ) %*% arr_terms_obs)*((
+          K_gaussian(
+            X_g, arr_centers[r, i,], 
+            hat_sigma
+            ) %*% arr_terms[r, i,])^gamma_val)*(
+              dnorm(X_g, mu_g,
+                    sd_g)^gamma_val))
+    
+    
+    mat_0[,i] <- (
+      t1[ix_0] + t2[ix_0] + t3[ix_0] 
+      + t4[ix_0] + t5[ix_0]
+      )
+    
+    arr_1[i] <- (
+      mean(t1[ix_1]) + mean(t2[ix_1]) 
+      + mean(t3[ix_1]) + mean(t4[ix_1])  
+      + mean(t5[ix_1]) 
+      )
+    
+  }
+    
+  arr_curve_RUI_MDPD[r, ] <- apply(
+    mat_0, 2, mean)
+  
+  ix_min_1 <- which.min(arr_1)
+  
+  T_i <- (sweep(mat_0, 1, mat_0[,ix_min_1], "-") 
+          + delta_weight*array(
+            rnorm(prod(dim(mat_0))),
+            dim=dim(mat_0)))
+  
+  T_bar <- apply(T_i, 2, mean)
+  
+  hat_s2_p_delta <- apply(
+    sweep(T_i, 2, T_bar, '-')^2,
+    2, mean)
+
+  bool_cs <- T_bar < qnorm(1-alpha_lev)*sqrt(hat_s2_p_delta/(n%/%2))
+  
+  arr_CI_RUI_MDPD[r,] <- c(
+    min(seq_theta[bool_cs]),
+    max(seq_theta[bool_cs]))
+}
+
+
+arr_coverage_RUI_MDPD <- sapply(
+  1:n_rep, function(r){
+    ((true_theta >= arr_CI_RUI_MDPD[r,1]) 
+     & (true_theta <= arr_CI_RUI_MDPD[r,2]))
+  })
+
+arr_CI_length_RUI_MDPD <- (
+  arr_CI_RUI_MDPD[,2]-arr_CI_RUI_MDPD[,1])
+  
+
+## Plot examples of CS
+# idx <- 1
+# 
+# plot(seq_theta, 
+#      arr_curve_RUI_MDPD[idx,],
+#      type='b')
+# segments(x0=arr_CI_RUI_MDPD[idx,1], 
+#          x1=arr_CI_RUI_MDPD[idx,2], 
+#          y0=min(arr_curve_RUI_MDPD[idx,]))
+# abline(v=true_theta)
+
+##  Print CS summary statistics
+# mean(arr_CI_length_RUI_MDPD)
+# mean(arr_coverage_RUI_MDPD)
+
+```
+
+
+### MMD
+#### Asymptotic CS
+
+```{r}
+
+set.seed(1234)
+
+theta_vec <- seq_theta
+n_t <- length(theta_vec)
+
+list_X <- lapply(1:n_rep, function(r){
+  t(sapply(1:n_t, function(i){
+    rnorm(n, theta_vec[i], sd=true_sigma)
+   }))
+})
+
+bandwidth_val <- 1
+
+arr_curve_MMD <- array(dim=c(n_rep, n_t))
+arr_CI_MMD <- array(dim=c(n_rep, 2))   
+
+for(r in 1:n_rep){
+  if(r %% 10 == 0) print(r)
+  
+  X <- list_X[[r]]
+  
+  k_XX <- sapply(
+    1:nrow(X), function(i){
+      k_xx <- gausskernel(X[i,], bandwidth_val)
+      k_xx[upper.tri(k_xx)]
+      })
+
+  Y_obs <- matrix(mat_Y_obs[,r], ncol = 1)
+  
+  k_XY <- sapply(
+    1:nrow(X), function(i){ 
+      
+      k_xy <- gausskernel(
+        matrix(c(X[i,], Y_obs), ncol=1), 
+        bandwidth_val)
+      
+      k_xy <- k_xy[1:n,(n+1):(2*n)] 
+      
+      k_xy
+      })
+    
+  k_YY <- gausskernel(matrix(Y_obs, ncol = 1),
+                      bandwidth_val)
+  k_YY <- k_YY[upper.tri(k_YY)]
+  
+  mmd_mat0 <- (
+    apply(k_XX, 2, mean) 
+    - 2*apply(k_XY, 2, mean) 
+    + mean(k_YY))
+    
+  mmd_mat0 <- sqrt(abs(mmd_mat0))
+    
+  C <- true_sigma^2*((bandwidth_val^2+true_sigma^2)*(bandwidth_val^2+3*true_sigma^2))^(-1/2-1)*(bandwidth_val^2+2*true_sigma^2)^(1+2)
+  
+  lambda_n <- ncol(X)/(
+    ncol(X) + length(Y_obs)
+  )
+  
+  C_lambda <- 1/((1-lambda_n)*lambda_n)*C
+
+  arr_curve_MMD[r,] <- mmd_mat0
+  
+  hat_theta <- theta_vec[which.min(mmd_mat0)]
+  
+  n_used <- min(ncol(X), length(obs_Y))
+  
+  arr_CI_MMD[r,] <- (
+    hat_theta + 2*c(-1, 1)*sqrt(C_lambda/n_used)
+  )
+}
+
+arr_CI_length_MMD <- (
+  arr_CI_MMD[,2] - arr_CI_MMD[,1])
+
+arr_coverage_MMD <- (
+  (arr_CI_MMD[,1] <= true_theta)
+  & (true_theta <= arr_CI_MMD[,2]))
+
+
+##  Print CS summary statistics
+# mean(arr_CI_length_MMD)
+# mean(arr_coverage_MMD)
+
+```
+
+#### Relative fit
+
+```{r}
+
+arr_CI_RUI_MMD <- array(dim=c(n_rep, 2))
+arr_curve_RUI_MMD <- array(
+  dim=c(n_rep, n_t))
+
+bandwidth_val <- 1
+
+for(r in 1:n_rep){
+  
+  if( r %% 10 == 0) print(r)
+  
+  X <- list_X[[r]]
+  
+  Y0 <- mat_Y_obs[1:(n%/%2), r]
+  X0 <- X[,1:(n%/%2)]
+  
+  Y1 <- mat_Y_obs[(n%/%2+1):n, r]
+  X1 <- X[,(n%/%2+1):n]
+  
+  mmd_0 <- sapply(
+    1:length(theta_vec), 
+    function(i){
+      crossMMD2_matrix(
+        X0[i,], Y0, bandwidth_val)
+    })
+  
+  mmd_1 <- sapply(
+    1:length(theta_vec), 
+    function(i){
+      crossMMD2(X1[i,], Y1, bandwidth_val)
+    })
+  
+  idx_hat_theta_1 <- which.min(mmd_1)
+  
+  T_i <- (
+    mmd_0 - mmd_0[,idx_hat_theta_1] 
+    + delta_weight*array(
+      rnorm(prod(dim(mmd_0))),
+      dim=dim(mmd_0))
+    )
+  
+  T_bar <- apply(T_i, 2, mean)
+  
+  hat_s2_p_delta <- apply(
+    sweep(T_i, 2, T_bar, '-')^2,
+    2, mean)
+    
+  bool_cs <- T_bar < qnorm(1-alpha_lev)*sqrt(hat_s2_p_delta/nrow(T_i))
+  
+  arr_CI_RUI_MMD[r,] <- c(
+    min(seq_theta[bool_cs]),
+    max(seq_theta[bool_cs]))
+  
+  arr_curve_RUI_MMD[r,] <- apply(mmd_0, 2, mean)
+}
+
+arr_CI_length_RUI_MMD <- arr_CI_RUI_MMD[,2] - arr_CI_RUI_MMD[,1]
+arr_coverage_RUI_MMD <- (
+  (arr_CI_RUI_MMD[,1] <= true_mu)&(true_mu <= arr_CI_RUI_MMD[,2]))
+
+##  Print CS summary statistics
+# mean(arr_CI_length_RUI_MMD)
+# mean(arr_coverage_RUI_MMD)
+
+
+## Plot CS example
+# i <- 30
+# 
+# plot(theta_vec, arr_curve_RUI_MMD[i,], 
+#      type = "b", 
+#      pch=19, cex=0.25, 
+#      xlab=bquote(theta), ylab=bquote(MMD))
+# points(theta_vec[which.min(arr_curve_RUI_MMD[i,])], 
+#        min(arr_curve_RUI_MMD[i,]), pch=19, cex=1.5, col='blue')
+# segments(
+#   x0=arr_CI_RUI_MMD[i,1], 
+#   x1=arr_CI_RUI_MMD[i,2], 
+#   y0=min(arr_curve_RUI_MMD[i,]),
+#   y1=min(arr_curve_RUI_MMD[i,]), 
+#   col="blue", lwd=2
+#       )
+# abline(v=true_theta, col='red')
+
+```
+
+
+
+# Gaus. Scale
+## Generate data
+```{r}
+
+# Observed data
+set.seed(101010)
+n_rep <- 100
+delta_weight <- 0.01
+alpha_lev <- 0.05
+n <- 2000
+n_g <- 5000
+trim_value <- 2
+
+true_mu <- mu_g <- 2.5
+true_sigma <- true_theta <- 1
+
+# Kernel distance
+seq_theta <- theta_vec <- seq(.75, 2., length.out=61) 
+n_t <-length(seq_theta)
+cv_d <- sd_g <- max(seq_theta)*1.1
+
+# p
+mat_Y_obs <- sapply(1:n_rep, function(i){
+  rnorm(n, mean=true_mu, sd=true_sigma)})
+
+list_X <- lapply(1:n_rep, function(r){
+ t(sapply(1:n_t, function(i){
+   rnorm(n, true_mu, sd=theta_vec[i])
+   }))
+})
+
+set.seed(1234)
+
+list_X_g <- lapply(1:n_rep, function(r){
+  rnorm(n_g, mean = mu_g, sd=sd_g)})
+
+```
+
+```{r}
+
+set.seed(123)
+n_t <- length(seq_theta)
+ntrain <- 5000
+
+list_X_g_train <- lapply(
+  1:n_rep, function(r){
+    rnorm(ntrain, mean = mu_g, sd=sd_g)})
+
+list_Y_theta_train <- list()
+for(r in 1:n_rep){
+  
+  Z_train <- rnorm(ntrain)
+  
+  list_Y_theta_train[[r]] <- sapply(
+    1:n_t, function(i){
+      Z_train*seq_theta[i] + true_mu
+    })
+}
+
+```
+
+## Likelihood
+### Asymptotic
+
+```{r}
+
+arr_true_likelihood_Y_scale <- t(sapply(
+  1:n_rep, function(r){
+    sapply(1:length(seq_theta), function(s){
+      likelihood_gaussian(
+        mat_Y_obs[,r], mu=true_mu,
+        sigma=seq_theta[s]
+      )
+    })
+}))
+  
+arr_CI_loglik_scale <- t(sapply(
+  1:n_rep, function(r){
+    ci <- seq_theta[(arr_true_likelihood_Y_scale[r,] 
+           >= max(arr_true_likelihood_Y_scale[r,]) - qchisq(1-alpha_lev, df=1)/2)]
+    c(min(ci), max(ci))
+    })
+  )
+
+arr_CI_length_loglik_scale <- arr_CI_loglik_scale[,2]-arr_CI_loglik_scale[,1]
+
+mean(arr_CI_length_loglik_scale)
+mean(true_theta >= arr_CI_loglik_scale[,1] & true_theta <= arr_CI_loglik_scale[,2])
+
+## Plot example
+# i <- 1
+# plot(seq_theta, arr_true_likelihood_Y_scale[i,], 
+#      type='b', cex=.25)
+```
+
+## Discrepancy-based approach
+### CV procedure for hyperparameter selection of density ratio terms
+
+```{r}
+# CV procedure adapted from github.com/hoxo-m/densratio
+
+set.seed(1234)
+
+min_x <- min(sapply(list_Y_theta_train, function(i) min(i)))
+max_x <- max(sapply(list_Y_theta_train, function(i) max(i)))
+
+min_center <- min(mat_Y_obs)*.75
+max_center <- max(mat_Y_obs)*.75
+
+# hyperparameters
+sigma_vals <- c(
+  0.001, .005, 0.01, 
+  .05, .075,
+  .1, .25, .3, .5, .75, 
+  1, 2, 5)
+lambda_vals <- c(
+  10^seq(-5, 1), 5*10^seq(-5, 1))
+
+b_vals <- c(25, 50, 75, 100) 
+
+# sample sizes
+n_m <- 5000
+
+nd <- n_m %/% 3
+nn <- n_m %/% 3
+
+x_n <- sample(mat_Y_obs[,1], nn, replace = T)
+x_d <- rnorm(nd, mean = mu_g, sd=sd_g)
+
+
+arr_val_LOOCV <- array(
+  dim=c(length(sigma_vals), 
+        length(lambda_vals), 
+        length(b_vals)))
+
+for(ib in 1:length(b_vals)){
+  b <- b_vals[ib]
+  print(b)
+  
+  for(j in 1:length(lambda_vals)){
+    for(k in 1:length(sigma_vals)){
+      
+      list_res_LOOC <- functions_LS_ratio_estimation(
+        x_n, x_d, sigma_vals[k], b=b, 
+        sample_cntr = F, 
+        min_center=min_center,
+        max_center=max_center
+        )
+        
+      lambda <- lambda_vals[j]
+      h <- list_res_LOOC$h
+      H <- list_res_LOOC$H
+      Xd <- t(list_res_LOOC$Xd)
+      Xn <- t(list_res_LOOC$Xn)
+      
+      hat_B <- H + lambda*(nd-1)/nd * diag(1, b)
+      hat_Bm1 <- solve(hat_B)
+      hat_B0 <- (
+        hat_Bm1 %*% h %*% t(rep(1, nn))
+        + hat_Bm1 %*% Xd %*% diag(
+          c((t(h) %*% hat_Bm1 %*% Xd)/(
+            nd*t(rep(1,nn))-t(rep(1,b))%*%(Xd*(hat_Bm1 %*% Xd))))))
+      
+      hat_B1 <- (
+        hat_Bm1 %*% Xn
+        + hat_Bm1 %*% Xd %*% diag(
+          c((t(rep(1, b)) %*% (Xn * (hat_Bm1 %*% Xd)))/(
+            nd*t(rep(1,nn))-t(rep(1,b))%*%(Xd*(hat_Bm1 %*% Xd))))))
+      
+      hat_B2 <- (nd-1)/(nd*(nn-1))*(nn*hat_B0 - hat_B1)
+      hat_B2[hat_B2 < 0] <- 0
+      
+      wd <- t(t(rep(1,b))%*%(Xd*hat_B2))
+      wn <- t(t(rep(1,b))%*%(Xn*hat_B2))
+      
+      arr_val_LOOCV[k,j, ib] <- t(wd)%*%wd/(2*nd) - t(rep(1,nn))%*%wn/nn
+      
+    }
+  }
+}
+
+idx_min_LOOCV <- which(arr_val_LOOCV == min(arr_val_LOOCV), arr.ind=TRUE) 
+hat_sigma <- sigma_vals[idx_min_LOOCV[1]]
+hat_lambda <- lambda_vals[idx_min_LOOCV[2]]
+hat_b <- b <- b_vals[idx_min_LOOCV[3]]
+
+list_vals <- functions_LS_ratio_estimation(
+  x_n, x_d, sigma=hat_sigma, b=b, 
+  sample_cntr = F, 
+  min_center=min_center, max_center=max_center)
+
+hat_beta_mat <- c(
+  solve(list_vals$H + hat_lambda*diag(rep(1, b))) %*% list_vals$h)
+
+hat_beta_mat[hat_beta_mat < 0] <- 0 
+
+## Plot results
+# xaxis <- seq(-1, 6, .1)
+# 
+# hat_r <- K_gaussian(
+#   xaxis, list_vals$ci, hat_sigma
+#   ) %*% hat_beta_mat
+# 
+# plot(xaxis, hat_r, lwd=2, 
+#      type='l', xlab='x', ylab='r(x)')
+# lines(
+#   xaxis, dnorm(xaxis, true_mu, sd=seq_theta[16])/dnorm(
+#   xaxis, mean = true_mu, sd = cv_d),
+#       col='red', lwd = 2)
+# legend('bottomright', 
+#        legend = c(bquote(hat(r)(x)),
+#                   bquote(r(x))),
+#        col=c('black', 'red'), lwd= 2)
+
+```
+
+
+### MHDE
+#### Asymptotic (ratio of ratios)
+
+```{r}
+# set.seed(123)
+df_sm <- 4 
+
+nd <- n
+nn <- n
+
+arr_coverage_MHDE_scale <- array(dim=c(n_rep))
+arr_CI_length_MHDE_scale <- array(dim=c(n_rep))
+arr_curve_MHDE_scale <- array(dim=c(n_rep, n_t)) 
+arr_CI_MHDE_scale <- array(dim=c(n_rep, 2)) 
+
+for(r in 1:n_rep){
+  
+  if(r%%10==0) print(r)
+  
+  Y_theta_sim <- t(list_X[[r]])
+  X_g_train <- list_X_g_train[[r]]
+  obs_Y <- mat_Y_obs[, r]#rnorm_mixt(n, theta = true_theta)
+  
+  arr_terms_theta <- array(dim=c(n_t, b))
+  arr_centers_theta <- array(dim=c(n_t, b)) 
+  
+  for(i in 1:n_t){
+    
+    list_vals_1 <- functions_LS_ratio_estimation(
+      Y_theta_sim[,i], X_g_train, 
+      sigma=hat_sigma, b=b, 
+      sample_cntr=F, 
+      min_center = min_center,
+      max_center = max_center
+      )
+  
+    hat_beta_mat_1 <- c(
+      solve(
+        list_vals_1$H + hat_lambda*diag(
+          rep(1, b))) %*% list_vals_1$h)
+    
+    hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+    arr_terms_theta[i,] <- hat_beta_mat_1
+    arr_centers_theta[i,] <- list_vals_1$ci
+  
+  }
+  
+  list_vals_2 <- functions_LS_ratio_estimation(
+    obs_Y, X_g_train, 
+    sigma=hat_sigma, b=b, sample_cntr=F, 
+    min_center = min_center,
+    max_center = max_center)
+  
+  hat_beta_mat_2 <- c(
+    solve(
+      list_vals_2$H + hat_lambda*diag(
+        rep(1, b))) %*% list_vals_2$h)
+  
+  hat_beta_mat_2[hat_beta_mat_2 < 0] <- 0
+  arr_terms_obs <- hat_beta_mat_2
+  arr_centers_obs <- list_vals_2$ci
+  
+  psi_mat <- array(dim = c(n, n_t))
+  psi_curve <- array(dim = c(n_t))
+  hat_s_theta <- array(
+    dim=dim(Y_theta_sim))
+  
+  hat_s_theta_obs <- array(
+    dim=c(n, n_t))
+  
+  hat_r_theta <- array(
+    dim=dim(Y_theta_sim))
+  
+  hat_r <- sqrt(
+    K_gaussian(obs_Y, arr_centers_obs,
+               hat_sigma
+               ) %*% arr_terms_obs)
+  
+  for(i in 1:n_t){
+    
+    # Only estimating one ratio
+    hat_s_theta[,i] <- sqrt(
+      (K_gaussian(Y_theta_sim[,i],
+                  arr_centers_theta[i,],
+                  hat_sigma
+                  ) %*% arr_terms_theta[i,]))
+    
+    hat_s_theta_obs[,i] <- sqrt(
+      (K_gaussian(obs_Y,
+                  arr_centers_theta[i,],
+                  hat_sigma
+                  ) %*% arr_terms_theta[i,]))
+    
+    hat_r_theta[,i] <- sqrt(
+      K_gaussian(
+        Y_theta_sim[,i], arr_centers_obs,
+        hat_sigma) %*% arr_terms_obs)
+  
+    t_1_trim <- (hat_r_theta[,i]/hat_s_theta[,i])
+    t_1_trim[c(hat_s_theta[,i])*dnorm(
+      Y_theta_sim[,i], mu_g ,sd_g) < .01] <- .0
+    
+    t_2_trim <- hat_s_theta_obs[,i]/hat_r
+    t_2_trim[c(hat_r)*dnorm(obs_Y, mu_g ,sd_g) < .01] <- .0
+    
+    psi_mat[,i] <- (t_1_trim[1:n] + t_2_trim)
+    
+    psi_curve[i] <- (
+      mean(t_1_trim)/2 + mean(t_2_trim)/2)
+    
+  }
+  
+  arr_curve_MHDE_scale[r,] <- 2-2*psi_curve
+  
+  psi_der <- sapply(1:n, function(i){
+    fun_spline <- smooth.spline(
+      seq_theta, psi_mat[i,], df = df_sm) 
+    d1 <- predict(fun_spline, deriv = 1)$y
+    d2 <- predict(fun_spline, deriv = 2)$y
+    
+    c(d1, d2)
+  })
+  
+  der_ratio <- sqrt(
+    (apply(psi_der[1:n_t,]^2, 1, sum)/apply(
+      psi_der[(n_t+1):(2*n_t),], 1, sum)^2))
+  
+  sigma_hat_sqr <- apply(
+    psi_der[1:n_t,]^2, 1, sum)/apply(
+      psi_der[(n_t+1):(2*n_t),], 1, sum)^2
+  
+  hat_theta_hellinger <- seq_theta[which.max(psi_curve)]
+  
+  ci_alpha <- hat_theta_hellinger + qnorm(1-alpha_lev/2)*c(-1,1)*der_ratio[
+    which.min(abs(seq_theta-hat_theta_hellinger))]
+  
+  arr_coverage_MHDE_scale[r] <-  (
+    ci_alpha[1] <= true_theta) & (ci_alpha[2] >= true_theta)
+  arr_CI_length_MHDE_scale[r] <- diff(ci_alpha)
+  
+  arr_CI_MHDE_scale[r,1] <- ci_alpha[1] 
+  arr_CI_MHDE_scale[r,2] <- ci_alpha[2] 
+  
+}
+
+
+
+# for(i in 1:10){
+#   plot(seq_theta, arr_curve_MHDE_scale[i,],
+#      type='b')
+#   segments(x0=arr_CI_MHDE_scale[i,1],
+#            x1=arr_CI_MHDE_scale[i,2],
+#            y0=min(arr_curve_MHDE_scale[i,]))
+#   abline(v=true_theta)
+# }
+
+
+# mean(arr_CI_length_MHDE_scale, na.rm=T)
+# mean(arr_coverage_MHDE_scale, na.rm=T)
+
+```
+
+#### Relative fit
+
+```{r, warning=F}
+ 
+# set.seed(1234)
+ 
+arr_CI_RUI_MHDE_scale <- array(dim=c(n_rep, 2))
+arr_curve_RUI_MHDE_scale <- array(dim=c(n_rep, n_t))
+
+for(r in 1:n_rep){
+  
+  if(r%%10==0) print(r)
+  X_g_0 <- list_X_g[[r]][1:(n%/%2)]
+  X_g_1 <- list_X_g[[r]][(n%/%2+1):n]
+  
+  Y_theta_sim_0 <- t(list_X[[r]])[
+    1:(n%/%2),]
+  Y_theta_sim_1 <- t(
+    list_X[[r]])[(n%/%2+1):n,]
+  
+  Y0 <- mat_Y_obs[1:(n%/%2), r]
+  Y1 <- mat_Y_obs[(n%/%2+1):n, r]
+  
+  arr_terms_theta_0 <- array(dim=c(n_t, b))
+  arr_centers_theta_0 <- array(dim=c(n_t, b)) 
+  
+  for(i in 1:n_t){
+    
+    list_vals_1 <- functions_LS_ratio_estimation(
+      Y_theta_sim_0[,i], X_g_0, 
+      sigma=hat_sigma, b=b, 
+      sample_cntr = F, 
+      min_center = min_center, 
+      max_center = max_center
+      )
+  
+    hat_beta_mat_1 <- c(
+      solve(
+        list_vals_1$H + hat_lambda*diag(
+          rep(1, b))) %*% list_vals_1$h)
+    
+    hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+    arr_terms_theta_0[i,] <- hat_beta_mat_1
+    arr_centers_theta_0[i,] <- list_vals_1$ci
+  }
+  
+  list_vals_2 <- functions_LS_ratio_estimation(
+    Y0, X_g_0, 
+    sigma=hat_sigma, b=b, 
+    sample_cntr = F, 
+    min_center = min_center, 
+    max_center = max_center)
+  
+  hat_beta_mat_2 <- c(
+    solve(
+      list_vals_2$H + hat_lambda*diag(
+        rep(1, b))) %*% list_vals_2$h)
+  
+  hat_beta_mat_2[hat_beta_mat_2 < 0] <- 0
+  arr_terms_obs_0 <- hat_beta_mat_2
+  arr_centers_obs_0 <- list_vals_2$ci
+  
+  arr_terms_theta_1 <- array(dim=c(n_t, b))
+  arr_centers_theta_1 <- array(dim=c(n_t, b)) 
+  
+  for(i in 1:n_t){
+    
+    list_vals_1 <- functions_LS_ratio_estimation(
+      Y_theta_sim_1[,i], X_g_1, 
+      sigma=hat_sigma, b=b, 
+      sample_cntr = F, 
+      min_center = min_center, 
+      max_center = max_center
+      )
+  
+    hat_beta_mat_1 <- c(
+      solve(
+        list_vals_1$H + hat_lambda*diag(
+          rep(1, b))) %*% list_vals_1$h)
+    
+    hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+    arr_terms_theta_1[i,] <- hat_beta_mat_1
+    arr_centers_theta_1[i,] <- list_vals_1$ci
+  }
+  
+  list_vals_2 <- functions_LS_ratio_estimation(
+    Y1, X_g_1, 
+    sigma=hat_sigma, b=b, 
+    sample_cntr = F, 
+    min_center = min_center, 
+    max_center = max_center)
+  
+  hat_beta_mat_2 <- c(
+    solve(
+      list_vals_2$H + hat_lambda*diag(
+        rep(1, b))) %*% list_vals_2$h)
+  
+  hat_beta_mat_2[hat_beta_mat_2 < 0] <- 0
+  arr_terms_obs_1 <- hat_beta_mat_2
+  arr_centers_obs_1 <- list_vals_2$ci
+  
+  # Here the psi function
+  mhde_mat0 <- array(dim = c(n%/%2, n_t))
+  mhde_curve_0 <- array(dim = c(n_t))
+  mhde_t1_mat0 <- array(
+    dim=c(n%/%2, n_t))
+  mhde_t2_mat0 <- array(
+    dim=c(n%/%2, n_t))
+  
+  hat_s_theta_0 <- array(
+    dim=dim(Y_theta_sim_0))
+  
+  hat_s_theta_obs_0 <- array(
+    dim=c(n%/%2, n_t))
+  
+  hat_r_theta_0 <- array(
+    dim=dim(Y_theta_sim_0))
+  
+  hat_r_0 <- sqrt(
+    K_gaussian(Y0, arr_centers_obs_0,
+               hat_sigma
+               ) %*% arr_terms_obs_0)
+  
+  for(i in 1:n_t){
+    
+    hat_s_theta_0[,i] <- sqrt(
+      (K_gaussian(Y_theta_sim_0[,i],
+                  arr_centers_theta_0[i,],
+                  hat_sigma
+                  ) %*% arr_terms_theta_0[i,]))
+    
+    hat_s_theta_obs_0[,i] <- sqrt(
+      (K_gaussian(Y0,
+                  arr_centers_theta_0[i,],
+                  hat_sigma
+                  ) %*% arr_terms_theta_0[i,]))
+    
+    hat_r_theta_0[,i] <- sqrt(
+      K_gaussian(
+        Y_theta_sim_0[,i], arr_centers_obs_0,
+        hat_sigma) %*% arr_terms_obs_0)
+  
+    t1 <- hat_s_theta_obs_0[,i]/hat_r_0
+    t1[c(hat_r_0)*dnorm(Y0, mu_g ,sd_g) < .01] <- .0
+     
+    t2 <-  (
+      hat_r_theta_0[,i]/hat_s_theta_0[,i])
+    t2[c(hat_s_theta_0[,i])*dnorm(Y_theta_sim_0[,i], mu_g ,sd_g) < .01] <- .0
+    
+    mhde_t1_mat0[,i] <- t1
+    mhde_t2_mat0[,i] <- t2
+    
+    mhde_mat0[,i] <- 2-2*(
+      t1/2 + t2[1:(n%/%2)]/2)
+    
+    mhde_curve_0[i] <- 2-2*(
+      mean(t1/2)+ mean(t2/2))
+    
+  }
+  
+  arr_curve_RUI_MHDE_scale[r,] <- mhde_curve_0
+  
+  mhde_curve1 <- array(dim = c(n_t))
+    
+  hat_s_theta_1 <- array(
+    dim=dim(Y_theta_sim_1))
+  
+  hat_s_theta_obs_1 <- array(
+    dim=c(n%/%2, n_t))
+  
+  hat_r_theta_1 <- array(
+    dim=dim(Y_theta_sim_1))
+  
+  hat_r_1 <- sqrt(
+    K_gaussian(Y1, arr_centers_obs_1,
+               hat_sigma
+               ) %*% arr_terms_obs_1)
+  
+  for(i in 1:n_t){
+    
+    hat_s_theta_1[,i] <- sqrt(
+      (K_gaussian(Y_theta_sim_1[,i],
+                  arr_centers_theta_1[i,],
+                  hat_sigma
+                  ) %*% arr_terms_theta_1[i,]))
+    
+    hat_s_theta_obs_1[,i] <- sqrt(
+      (K_gaussian(Y1,
+                  arr_centers_theta_1[i,],
+                  hat_sigma
+                  ) %*% arr_terms_theta_1[i,]))
+    
+    hat_r_theta_1[,i] <- sqrt(
+      K_gaussian(
+        Y_theta_sim_1[,i], arr_centers_obs_1,
+        hat_sigma) %*% arr_terms_obs_1)
+  
+    t1_1 <- hat_s_theta_obs_1[,i]/hat_r_1
+    t1_1[c(hat_r_1)*dnorm(Y1, mu_g ,sd_g) < .01] <- .0
+    
+    t2_1 <- hat_r_theta_1[,i]/hat_s_theta_1[,i]
+    t2_1[c(hat_s_theta_1[,i])*dnorm(Y_theta_sim_1[,i], mu_g ,sd_g) < .01] <- .0
+    
+    mhde_curve1[i] <- 2-2*(
+      mean(t1_1)/2 + mean(t2_1)/2)
+  }
+  
+  idx_MLE <- which.min(mhde_curve1)
+  
+  U_i <- -sweep(
+    mhde_t1_mat0, 1, mhde_t1_mat0[,idx_MLE], '-')  
+  
+  V_i <- -sweep(
+    mhde_t2_mat0, 1, mhde_t2_mat0[,idx_MLE], '-')  
+  
+  T_i <- (
+    U_i + V_i + delta_weight*array(
+      rnorm(prod(dim(U_i))),
+      dim=dim(U_i))
+  )
+  
+  T_bar <- apply(T_i, 2, mean)
+  
+  hat_s2_p_delta <- apply(
+    sweep(T_i, 2, T_bar, '-')^2,
+    2, mean)
+
+  bool_cs <- T_bar < qnorm(1-alpha_lev)*sqrt(hat_s2_p_delta/(n%/%2))
+  
+  hat_theta <- seq_theta[
+    which.min(arr_curve_RUI_MHDE_scale[r,])]
+  
+  arr_CI_RUI_MHDE_scale[r,] <- c(
+    min(seq_theta[bool_cs]),
+    max(seq_theta[bool_cs]))
+}
+
+arr_coverage_RUI_MHDE_scale <- sapply(
+  1:n_rep, function(r){
+    ((true_theta >= arr_CI_RUI_MHDE_scale[r,1]) 
+     & (true_theta <= arr_CI_RUI_MHDE_scale[r,2]))
+  })
+
+arr_CI_length_RUI_MHDE_scale <- (
+  arr_CI_RUI_MHDE_scale[,2]-arr_CI_RUI_MHDE_scale[,1])
+
+
+# idx <- 3
+# plot(seq_theta, 
+#      arr_curve_RUI_MHDE_scale[idx,],
+#      type='b')
+# segments(x0=arr_CI_RUI_MHDE_scale[idx,1], 
+#          x1=arr_CI_RUI_MHDE_scale[idx,2], 
+#          y0=min(arr_curve_RUI_MHDE_scale[idx,]))
+# abline(v=true_theta)
+
+# mean(arr_CI_length_RUI_MHDE_scale)
+# mean(arr_coverage_RUI_MHDE_scale)
+
+# i <- 4
+# par(mfrow=c(2,1), mar=c(4, 4, 2, 0))
+# plot(seq_theta, arr_true_likelihood_Y_scale[i,], 
+#      type='b', cex=.25, ylab = "log-likelihood", 
+#      xaxt='s', xlab = "")
+# plot(seq_theta, -(arr_curve_MHDE_scale[i,]), col='blue', 
+#      ylab = "MHDE", xlab=bquote(theta))
+
+```
+
+
+### MDPD
+
+#### Asymptotic confidence sets
+
+```{r}
+
+hat_b_obs <- hat_b
+hat_lambda_obs <- hat_lambda
+hat_sigma_obs <- hat_sigma_model <- hat_sigma
+
+```
+
+
+```{r}
+gamma_val <- 1
+# set.seed(1234)
+
+df_sm <- 4
+
+arr_CI_MDPD_scale <- array(dim=c(n_rep, 2))
+arr_curve_MDPD_scale <- array(
+  dim=c(n_rep, n_t))
+arr_coverage_MDPD_scale <- array(
+  dim=c(n_rep))
+
+for(r in 1:n_rep){
+  
+  if(r%%10==0) print(r)
+  X_g_train <- list_X_g_train[[r]]
+  X_g <- list_X_g[[r]]
+  obs_Y <- mat_Y_obs[,r]
+  Y_theta_sim <- t(list_X[[r]])  
+
+  arr_terms <- array(dim=c(n_t, b))
+  arr_centers <- array(dim=c(n_t, b))   
+    
+  for(i in 1:n_t){
+    
+    list_vals_1 <- functions_LS_ratio_estimation(
+      Y_theta_sim[,i], X_g_train,
+      sigma=hat_sigma, b=b, sample_cntr = F, 
+      min_center = min_center, max_center = max_center)
+    
+    hat_beta_mat_1 <- c(
+      solve(list_vals_1$H + hat_lambda*diag(rep(1, b))) %*% list_vals_1$h)
+    
+    hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+    
+    arr_terms[i,] <- hat_beta_mat_1
+    
+    arr_centers[i,] <- list_vals_1$ci
+    
+  }
+  
+  list_vals_2 <- functions_LS_ratio_estimation(
+    obs_Y, X_g_train, 
+    sigma=hat_sigma, b=b, 
+        sample_cntr = F, 
+        min_center=min_center,
+        max_center=max_center)
+  
+  hat_beta_mat_2 <- c(
+    solve(
+      list_vals_2$H + hat_lambda*diag(
+        rep(1, b))) %*% list_vals_2$h)
+  
+  hat_beta_mat_2[hat_beta_mat_2 < 0] <- 0
+  arr_terms_obs <- hat_beta_mat_2
+  arr_centers_obs <- list_vals_2$ci
+  
+  mdpd_mat_scale <- array(dim = c(n, n_t))
+  mdpd_curve_scale <- numeric(n_t) 
+  
+  for(i in 1:n_t){
+    
+    t1 <- (1+gamma_val)*(((
+      K_gaussian(
+        Y_theta_sim[,i], 
+        arr_centers[i,], hat_sigma_model
+        ) %*% arr_terms[i,]
+      )*dnorm(
+        Y_theta_sim[,i], mu_g, sd_g))^gamma_val)
+      
+    t2 <- -gamma_val*(1+1/gamma_val)*((
+      K_gaussian(
+        Y_theta_sim[,i], 
+        arr_centers[i,], hat_sigma_model
+        ) %*% arr_terms[i,]
+      )^(gamma_val-1))*(K_gaussian(
+        Y_theta_sim[,i], 
+        arr_centers_obs, hat_sigma_model
+        ) %*% arr_terms_obs)*(
+          dnorm(
+            Y_theta_sim[,i], mu_g, sd_g)^gamma_val)
+    
+    t3 <- -(1+1/gamma_val)*(
+      ((
+        K_gaussian(obs_Y, 
+        arr_centers[i,], hat_sigma_model
+        ) %*% arr_terms[i,]
+      )*dnorm(obs_Y, mu_g, sd_g))^gamma_val)
+    
+    t4 <- -gamma_val*(
+      (dnorm(X_g, mu_g, sd_g)^gamma_val)*((
+        K_gaussian(
+          X_g, arr_centers[i,], hat_sigma_model
+          ) %*% arr_terms[i,]
+        )^(gamma_val+1)))
+    
+    t5 <- +gamma_val*(1+1/gamma_val)*(
+      (K_gaussian(
+        X_g, 
+        arr_centers_obs, hat_sigma_model
+        ) %*% arr_terms_obs)*((
+          K_gaussian(
+            X_g, arr_centers[i,], 
+            hat_sigma_model
+            ) %*% arr_terms[i,])^gamma_val)*(
+              dnorm(X_g, mu_g, sd_g)^gamma_val))
+    
+    mdpd_curve_scale[i] <- (
+      mean(t1) + mean(t2) + mean(t3) 
+      + mean(t4) + mean(t5)
+      )
+    
+    mdpd_mat_scale[,i] <- (
+      t1[1:n] + t2[1:n] + t3[1:n] + t4[1:n] + t5[1:n]
+      )
+    
+  }
+  
+  arr_curve_MDPD_scale[r,] <- mdpd_curve_scale
+  
+  mdpd_der <- sapply(1:n, function(i){
+    fun_spline <- smooth.spline(
+      seq_theta, mdpd_mat_scale[i,], df = df_sm)
+    d1 <- predict(fun_spline, deriv = 1)$y
+    d2 <- predict(fun_spline, deriv = 2)$y
+    c(d1, d2)
+  })
+  
+  der_ratio <- sqrt(
+    (apply(mdpd_der[1:n_t,]^2, 1, sum,
+           na.rm=T)/apply(
+             mdpd_der[(n_t+1):(2*n_t),], 1, sum, na.rm=T)^2))
+  
+  sigma_hat_sqr <- apply(
+    mdpd_der[1:n_t,]^2, 1, sum, na.rm=T)/apply(
+      mdpd_der[(n_t+1):(2*n_t),], 1, sum, na.rm=T)^2
+  
+  hat_theta_mdpd <- seq_theta[which.min(mdpd_curve_scale)]
+  
+  ci_alpha <- hat_theta_mdpd + qnorm(p = (1-alpha_lev/2))*c(-1,1)*der_ratio[
+    which.min(abs(seq_theta-hat_theta_mdpd))]
+  
+  arr_CI_MDPD_scale [r,1] <- min(ci_alpha)
+  arr_CI_MDPD_scale [r,2] <- max(ci_alpha)
+  
+  arr_coverage_MDPD_scale[r] <- (
+    (true_theta >= arr_CI_MDPD_scale [r,1]) 
+    & (true_theta <= arr_CI_MDPD_scale [r,2]))
+  
+}
+
+arr_CI_length_MDPD_scale <- (arr_CI_MDPD_scale[,2] - arr_CI_MDPD_scale[,1])
+
+
+# idx <- 46
+# 
+# plot(seq_theta, 
+#      arr_curve_MDPD_scale[idx,],
+#      type='b')
+# segments(x0=arr_CI_MDPD_scale[idx,1], 
+#          x1=arr_CI_MDPD_scale[idx,2], 
+#          y0=min(arr_curve_MDPD_scale[idx,]))
+# abline(v=true_theta)
+# 
+# mean(arr_CI_length_MDPD_scale)
+# mean(arr_coverage_MDPD_scale)
+
+```
+
+### Relative fit
+
+```{r}
+
+arr_CI_RUI_MDPD_scale <- array(dim=c(n_rep, 2))
+arr_curve_RUI_MDPD_scale <- array(
+  dim=c(n_rep, n_t))
+list_bool_CS <- list()
+set.seed(12345)
+
+for(r in 1:n_rep){
+  
+  if(r%%10 ==0)print(r)
+  
+  ix_0 <- 1:(n%/%2)
+  ix_1 <- (n%/%2+1):n
+
+  obs_Y <- mat_Y_obs[,r]
+  Y_theta_sim <- t(list_X[[r]])
+  X_g_train <- list_X_g_train[[r]]
+  X_g <- list_X_g[[r]]
+  
+  arr_terms <- array(dim=c(n_t, b))
+  arr_centers <- array(dim=c(n_t, b))   
+    
+  for(i in 1:n_t){
+    
+    list_vals_1 <- functions_LS_ratio_estimation(
+      Y_theta_sim[,i], X_g_train,
+      sigma=hat_sigma, b=b, sample_cntr = F, 
+      min_center = min_center, 
+      max_center = max_center)
+    
+    hat_beta_mat_1 <- c(
+      solve(list_vals_1$H + hat_lambda*diag(rep(1, b))) %*% list_vals_1$h)
+    
+    hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+    
+    arr_terms[i,] <- hat_beta_mat_1
+    
+    arr_centers[i,] <- list_vals_1$ci
+    
+  }
+  
+  list_vals_2 <- functions_LS_ratio_estimation(
+    obs_Y, X_g_train, 
+    sigma=hat_sigma_obs, 
+    b=hat_b_obs, 
+    sample_cntr = F, 
+    min_center = min_center,
+    max_center = max_center)
+  
+  hat_beta_mat_2 <- c(
+    solve(
+      list_vals_2$H + hat_lambda_obs*diag(
+        rep(1, hat_b_obs))) %*% list_vals_2$h)
+  
+  hat_beta_mat_2[hat_beta_mat_2 < 0] <- 0
+  
+  arr_terms_obs <- hat_beta_mat_2
+  arr_centers_obs <- list_vals_2$ci
+
+  mat_0 <- array(dim=c(n%/%2, n_t))
+  arr_1 <- array(dim=n_t)
+  
+  for(i in 1:n_t){
+    
+    t1 <- (1+gamma_val)*(((
+      K_gaussian(
+        Y_theta_sim[,i], 
+        arr_centers[i,], hat_sigma
+        ) %*% arr_terms[i,]
+      )*dnorm(
+        Y_theta_sim[,i], 
+        mu_g, sd_g))^gamma_val)
+      
+    t2 <- -gamma_val*(1+1/gamma_val)*((
+      K_gaussian(
+        Y_theta_sim[,i], 
+        arr_centers[i,], hat_sigma
+        ) %*% arr_terms[i,]
+      )^(gamma_val-1))*(K_gaussian(
+        Y_theta_sim[,i], 
+        arr_centers_obs, hat_sigma
+        ) %*% arr_terms_obs)*(
+          dnorm(
+            Y_theta_sim[,i], 
+            mu_g, sd_g)^gamma_val)
+    
+    t3 <- -(1+1/gamma_val)*(
+      ((
+        K_gaussian(obs_Y, 
+        arr_centers[i,], hat_sigma
+        ) %*% arr_terms[i,]
+      )*dnorm(obs_Y, mu_g, sd_g))^gamma_val)
+    
+    t4 <- -gamma_val*(
+      (dnorm(X_g, mu_g, sd_g)^gamma_val)*((
+        K_gaussian(
+          X_g, arr_centers[i,], hat_sigma
+          ) %*% arr_terms[i,]
+        )^(gamma_val+1)))
+    
+    t5 <- +gamma_val*(1+1/gamma_val)*(
+      (K_gaussian(
+        X_g, 
+        arr_centers_obs, hat_sigma
+        ) %*% arr_terms_obs)*((
+          K_gaussian(
+            X_g, arr_centers[i,], 
+            hat_sigma
+            ) %*% arr_terms[i,])^gamma_val)*(
+              dnorm(X_g, mu_g,
+                    sd_g)^gamma_val))
+    
+    
+    mat_0[,i] <- (
+      t1[ix_0] + t2[ix_0] + t3[ix_0] 
+      + t4[ix_0] + t5[ix_0]
+      )
+    
+    arr_1[i] <- (
+      mean(t1[ix_1]) + mean(t2[ix_1]) 
+      + mean(t3[ix_1]) + mean(t4[ix_1])  
+      + mean(t5[ix_1]) 
+      )
+    
+    
+  }
+    
+  arr_curve_RUI_MDPD_scale[r, ] <- apply(
+    mat_0, 2, mean)
+  
+  ix_min_1 <- which.min(arr_1)
+  
+  T_i <- (sweep(mat_0, 1, mat_0[,ix_min_1], "-") 
+          + delta_weight*array(
+            rnorm(prod(dim(mat_0))),
+            dim=dim(mat_0)))
+  
+  T_bar <- apply(T_i, 2, mean)
+  
+  hat_s2_p_delta <- apply(
+    sweep(T_i, 2, T_bar, '-')^2,
+    2, mean)
+
+  bool_cs <- T_bar < qnorm(1-alpha_lev)*sqrt(hat_s2_p_delta/(n%/%2))
+  
+  arr_CI_RUI_MDPD_scale[r,] <- c(
+    min(seq_theta[bool_cs]),
+    max(seq_theta[bool_cs]))
+
+}
+
+arr_coverage_RUI_MDPD_scale <- sapply(
+  1:n_rep, function(r){
+    ((true_theta >= arr_CI_RUI_MDPD_scale[r,1]) 
+     & (true_theta <= arr_CI_RUI_MDPD_scale[r,2]))
+  })
+
+arr_CI_length_RUI_MDPD_scale <- (
+  arr_CI_RUI_MDPD_scale[,2]-arr_CI_RUI_MDPD_scale[,1])
+  
+
+## Plot exploratory result
+# idx <- 3
+# plot(seq_theta, 
+#      arr_curve_RUI_MDPD_scale[idx,],
+#      type='b')
+# segments(x0=arr_CI_RUI_MDPD_scale[idx,1], 
+#          x1=arr_CI_RUI_MDPD_scale[idx,2], 
+#          y0=min(arr_curve_RUI_MDPD_scale[idx,]))
+# abline(v=true_theta)
+ 
+## Print summary statistics of the CS 
+# print(mean(arr_CI_length_RUI_MDPD_scale))
+# print(mean(arr_coverage_RUI_MDPD_scale))
+
+```
+
+
+### MMD
+#### Asymptotic confidence sets
+
+```{r}
+# # 
+# set.seed(1234)
+
+bandwidth_val <- 1
+
+arr_curve_MMD_scale <- array(
+  dim=c(n_rep, n_t))
+arr_CI_MMD_scale <- array(
+  dim=c(n_rep, 2))   
+
+for(r in 1:n_rep){
+  if(r%%10==0) print(r)
+  X <- list_X[[r]]#t(list_X[[r]])
+  
+  k_XX <- sapply(
+    1:nrow(X), function(i){
+      k_xx <- gausskernel(X[i,],
+                          bandwidth_val)
+      k_xx[upper.tri(k_xx)]
+  })
+  
+  Y_obs <- matrix(mat_Y_obs[,r], ncol = 1)
+  
+  k_XY <- sapply(
+    1:nrow(X), function(i){
+      # dist_xy <- c(X[i,], mat_Y_obs))
+      # bandwidth_val <- median(
+      #   dist_xy[upper.tri(dist_xy)]) 
+      
+      k_xy <- gausskernel(
+        matrix(c(X[i,], Y_obs), ncol=1), 
+        bandwidth_val)
+      
+      k_xy <- k_xy[1:n,(n+1):(2*n)] 
+      
+      k_xy
+      })
+    
+  k_YY <- gausskernel(matrix(Y_obs, ncol = 1),
+                      bandwidth_val)
+  k_YY <- k_YY[upper.tri(k_YY)]
+  
+  mmd_mat0 <- (
+    apply(k_XX, 2, mean) 
+    - 2*apply(k_XY, 2, mean) 
+    + mean(k_YY))
+    
+  mmd_mat0 <- sqrt(abs(mmd_mat0))
+  
+  s <- theta_vec[which.min(mmd_mat0)]^2
+  #true_sigma^2  
+  
+  C <- ((bandwidth_val^2+2*s)^2
+        *((bandwidth_val^2+s)^(-1/2-2)
+          *(bandwidth_val^2+2*s)^(1+2)
+          *(bandwidth_val^2+3*s)^(-1/2-2)
+          *((bandwidth_val^2+2*s)^2+2*s^2/1)
+          -1))/((1+2)^2*s^2)
+    
+  lambda_n <- ncol(X)/(
+    ncol(X) + length(Y_obs)
+  )
+  
+  C_lambda <- 1/((1-lambda_n)*lambda_n)*C
+
+  arr_curve_MMD_scale[r,] <- mmd_mat0
+  
+  hat_theta <- theta_vec[which.min(mmd_mat0)]
+  n_used <- min(ncol(X), length(obs_Y))
+  arr_CI_MMD_scale[r,] <- (
+    hat_theta + 2*c(-1, 1)*sqrt(C_lambda/n_used)
+  )
+}
+
+arr_CI_length_MMD_scale <- (
+  arr_CI_MMD_scale[,2] - arr_CI_MMD_scale[,1])
+
+arr_coverage_MMD_scale <- (
+  (arr_CI_MMD_scale[,1] <= true_theta)
+  & (true_theta <= arr_CI_MMD_scale[,2]))
+
+```
+
+#### Relative fit confidence sets
+
+```{r}
+
+set.seed(123)
+
+arr_CI_RUI_MMD_scale <- array(
+  dim=c(n_rep, 2))
+arr_curve_RUI_MMD_scale <- array(
+  dim=c(n_rep, n_t))
+
+bandwidth_val <- 1
+
+for(r in 1:n_rep){
+  
+  if(r%%10==0) print(r)
+  
+  Y_theta_sim <- t(list_X[[r]])
+  
+  Y0 <- mat_Y_obs[1:(n%/%2), r]
+  X0 <- t(Y_theta_sim)[,1:(n%/%2)]
+  
+  Y1 <- mat_Y_obs[(n%/%2+1):n, r]
+  X1 <- t(Y_theta_sim)[,(n%/%2+1):n]
+  
+  mmd_0 <- sapply(
+    1:length(theta_vec), 
+    function(i){
+      crossMMD2_matrix(
+        X0[i,], Y0, bandwidth_val)
+    })
+  
+  mmd_1 <- sapply(
+    1:length(theta_vec), 
+    function(i){
+      crossMMD2(X1[i,], Y1, bandwidth_val)
+    })
+  
+  idx_hat_theta_1 <- which.min(mmd_1)
+  
+  # Need to figure out how to estimate the sd!
+  T_i <- (
+    mmd_0 - mmd_0[,idx_hat_theta_1] 
+    + delta_weight*array(
+      rnorm(prod(dim(mmd_0))),
+      dim=dim(mmd_0))
+    )
+  
+  T_bar <- apply(T_i, 2, mean)
+  
+  hat_s2_p_delta <- apply(
+    sweep(T_i, 2, T_bar, '-')^2,
+    2, mean)
+    
+  bool_cs <- T_bar < qnorm(1-alpha_lev)*sqrt(hat_s2_p_delta/nrow(T_i))
+  
+  arr_CI_RUI_MMD_scale[r,] <- c(
+    min(seq_theta[bool_cs]),
+    max(seq_theta[bool_cs]))
+  
+  arr_curve_RUI_MMD_scale[r,] <- apply(
+    mmd_0, 2, mean)
+}
+
+arr_CI_length_RUI_MMD_scale <- arr_CI_RUI_MMD_scale[,2] - arr_CI_RUI_MMD_scale[,1]
+arr_coverage_RUI_MMD_scale <- (
+  (arr_CI_RUI_MMD_scale[,1] <= true_theta)&(true_theta <= arr_CI_RUI_MMD_scale[,2]))
+
+
+# mean(arr_CI_length_RUI_MMD_scale)
+# mean(arr_coverage_RUI_MMD_scale)
+
+
+# i <- 4
+# # arr_curve_RUI_MMD <- apply(mmd_0, 2, mean)
+# plot(theta_vec, arr_curve_RUI_MMD_scale[i,], 
+#      type = "b", 
+#      pch=19, cex=0.25, 
+#      xlab=bquote(theta), ylab=bquote(MMD))
+# points(theta_vec[which.min(arr_curve_RUI_MMD_scale[i,])], 
+#        min(arr_curve_RUI_MMD_scale[i,]), pch=19, cex=1.5, col='blue')
+# segments(
+#   x0=arr_CI_RUI_MMD_scale[i,1], 
+#   x1=arr_CI_RUI_MMD_scale[i,2], 
+#   y0=min(arr_curve_RUI_MMD_scale[i,]),
+#   y1=min(arr_curve_RUI_MMD_scale[i,]), 
+#   col="blue", lwd=2
+#       )
+# abline(v=true_theta, col='red')
+
+```
+
+
+
+# Figures
+## CS coverage and length
+
+```{r}
+
+df_CI <- data.frame(
+  avg_length = c(
+    mean(arr_CI_length_MHDE),
+    mean(arr_CI_length_MDPD),
+    mean(arr_CI_length_MMD),
+    mean(arr_CI_length_RUI_MHDE),
+    mean(arr_CI_length_RUI_MDPD),
+    mean(arr_CI_length_RUI_MMD),
+    mean(arr_CI_length_MHDE_scale),
+    mean(arr_CI_length_MDPD_scale),
+    mean(arr_CI_length_MMD_scale),
+    mean(arr_CI_length_RUI_MHDE_scale),
+    mean(arr_CI_length_RUI_MDPD_scale),
+    mean(arr_CI_length_RUI_MMD_scale)
+    ),
+  se_length = c(
+    sd(arr_CI_length_MHDE)/sqrt(n_rep),
+    sd(arr_CI_length_MDPD)/sqrt(n_rep),
+    sd(arr_CI_length_MMD)/sqrt(n_rep),
+    sd(arr_CI_length_RUI_MHDE)/sqrt(n_rep),
+    sd(arr_CI_length_RUI_MDPD)/sqrt(n_rep),
+    sd(arr_CI_length_RUI_MMD)/sqrt(n_rep),
+    sd(arr_CI_length_MHDE_scale)/sqrt(n_rep),
+    sd(arr_CI_length_MDPD_scale)/sqrt(n_rep),
+    sd(arr_CI_length_MMD_scale)/sqrt(n_rep),
+    sd(arr_CI_length_RUI_MHDE_scale
+       )/sqrt(n_rep),
+    sd(arr_CI_length_RUI_MDPD_scale
+       )/sqrt(n_rep),
+    sd(arr_CI_length_RUI_MMD_scale
+       )/sqrt(n_rep)
+    ),
+  avg_coverage = c(
+    mean(arr_coverage_MHDE),
+    mean(arr_coverage_MDPD),
+    mean(arr_coverage_MMD),
+    mean(arr_coverage_RUI_MHDE),
+    mean(arr_coverage_RUI_MDPD),
+    mean(arr_coverage_RUI_MMD),
+    mean(arr_coverage_MHDE_scale),
+    mean(arr_coverage_MDPD_scale),
+    mean(arr_coverage_MMD_scale),
+    mean(arr_coverage_RUI_MHDE_scale),
+    mean(arr_coverage_RUI_MDPD_scale),
+    mean(arr_coverage_RUI_MMD_scale)
+    ),
+  se_coverage = c(
+    sd(arr_coverage_MHDE)/sqrt(n_rep),
+    sd(arr_coverage_MDPD)/sqrt(n_rep),
+    sd(arr_coverage_MMD)/sqrt(n_rep),
+    sd(arr_coverage_RUI_MHDE)/sqrt(n_rep),
+    sd(arr_coverage_RUI_MDPD)/sqrt(n_rep),
+    sd(arr_coverage_RUI_MMD)/sqrt(n_rep),
+    sd(arr_coverage_MHDE_scale)/sqrt(n_rep),
+    sd(arr_coverage_MDPD_scale)/sqrt(n_rep),
+    sd(arr_coverage_MMD_scale)/sqrt(n_rep),
+    sd(arr_coverage_RUI_MHDE_scale
+       )/sqrt(n_rep),
+    sd(arr_coverage_RUI_MDPD_scale
+       )/sqrt(n_rep),
+    sd(arr_coverage_RUI_MMD_scale
+       )/sqrt(n_rep)
+    ),
+  divergence = c(
+    rep(c("MHDE", "MDPD", "MMD"),2), 
+    rep(c("MHDE", "MDPD", "MMD"),2)), 
+  inference = rep(c("location",
+                    "scale"),
+                  c(6, 6)), 
+  CI_type = c(rep(c("asymptotic",
+                      "relative_fit"),
+                    each=3), 
+              rep(c("asymptotic",
+                      "relative_fit"),
+                    each=3)
+              )
+)
+
+df_CI$CI_coverage_min <- sapply(
+  1:nrow(df_CI), function(i){
+    max(0, df_CI$avg_coverage[i]-2*df_CI$se_coverage[i])
+  })
+
+df_CI$CI_coverage_max <- sapply(
+  1:nrow(df_CI), function(i){
+    min(1, df_CI$avg_coverage[i]+2*df_CI$se_coverage[i])
+  })
+
+df_CI$CI_length_min <- sapply(
+  1:nrow(df_CI), function(i){
+    max(0, df_CI$avg_length[i]-2*df_CI$se_length[i])
+  })
+
+df_CI$CI_length_max <- sapply(
+  1:nrow(df_CI), function(i){
+    df_CI$avg_length[i]+2*df_CI$se_length[i]
+  })
+
+```
+
+
+```{r}
+
+g1 <- df_CI %>% ggplot() +
+  geom_point(aes(x=divergence, 
+                 y=avg_length
+                 )) +
+  geom_errorbar(
+    aes(
+      x=divergence,
+      ymin=CI_length_min, 
+      ymax=CI_length_max)) + 
+  facet_grid(inference~CI_type, scales = "free") +
+  ylim(0, 1.5) +
+  theme_bw() + ylab("length")
+g1
+# ggsave(
+#   "average_length_divergences_3div_updated.png", g1)
+
+g2 <- df_CI %>%
+  ggplot() +
+  geom_hline(yintercept=1-alpha_lev, 
+             col="gray", lwd=0.75, lty=2) +
+  geom_point(aes(x=divergence,
+                 y=avg_coverage)) +
+  geom_errorbar(
+    aes(x= divergence,
+        ymin=CI_coverage_min,
+        ymax=CI_coverage_max)) + 
+  facet_grid(inference~CI_type, scales = "free") +
+  ylim(0, 1.05) + theme_bw() +
+  ylab("coverage")
+# ggsave(
+#   "average_coverage_divergences_3div_updated.png",
+#   g2)
+
+g2
+
+```
+
+## Loss functions
+
+
+### Location 
+
+
+#### Raw losses
+
+```{r}
+# arr_coverage_MMD
+seq_theta_loc <- seq(2.1, 2.8, length.out=50)
+true_theta_loc <- true_mu#2.5
+  
+pars_labs <- c(bquote("\u2113"[theta]), 
+               bquote(-L[2]^2~"("~p[theta]~","~p~")"), 
+               bquote(-H^2~"("~p[theta]~","~p~")"), 
+               bquote(-MMD^2~"("~p[theta]~","~p~")"))
+
+i <- 5
+marg_cs <- 0.01
+df_results_loss <- data.frame(
+  "loss"= c(
+    arr_true_likelihood_Y[i,], 
+    -arr_curve_MHDE[i,], 
+    -arr_curve_MDPD[i,], 
+    -arr_curve_MMD[i,]),
+  "type_loss" = rep(
+    c("log-likelihood", "MHDE", 
+      "MDPD", "MMD"), each=length(seq_theta_loc)),
+  "theta"=rep(seq_theta_loc, 4)
+) %>% group_by(type_loss) %>%
+  mutate(norm_loss = (loss-min(loss))/(max(loss)-min(loss)))
+
+g1 <- df_results_loss %>%
+  ggplot() +
+  geom_vline(xintercept = true_theta_loc, col='indianred1', lwd=1.5)+ 
+  geom_point(aes(x=theta, y=norm_loss)) +
+  geom_line(aes(x=theta, y=norm_loss)) +
+  geom_segment(data=data.frame(
+    l_end = c(
+      arr_CI_loglik[i,1],
+      arr_CI_MHDE[i,1],
+      arr_CI_MDPD[i,1],
+      arr_CI_MMD[i,1],
+      arr_CI_RUI_MHDE[i,1],
+      arr_CI_RUI_MDPD[i,1],
+      arr_CI_RUI_MMD[i,1])-marg_cs,
+    u_end = c(
+      arr_CI_loglik[i,2],
+      arr_CI_MHDE[i,2],
+      arr_CI_MDPD[i,2],
+      arr_CI_MMD[i,2],
+      arr_CI_RUI_MHDE[i,2],
+      arr_CI_RUI_MDPD[i,2],
+      arr_CI_RUI_MMD[i,2]
+      )+marg_cs,
+    type_loss = c(
+      "log-likelihood",
+      rep(c("MHDE", "MDPD", "MMD"), 2)), 
+    type_CS = rep(c("Asympt. approximation", "relative fit"), c(4, 3)),
+    max_val = c(rep(1.1, 4), rep(1.175, 3)) 
+    ),
+    aes(x=l_end, xend=u_end, y=max_val, yend=max_val, col=type_CS), 
+    lwd=3.) +
+  geom_point(data=data.frame(
+      optimizer = c(
+        seq_theta_loc[which.max(arr_true_likelihood_Y[i,])],
+        seq_theta_loc[which.min(arr_curve_MHDE[i,])],
+        seq_theta_loc[which.min(arr_curve_MDPD[i,])],
+        seq_theta_loc[which.min(arr_curve_MMD[i,])]),
+      type_loss = c(
+        "log-likelihood", "MHDE", "MDPD", "MMD"), 
+      max_val = rep(1.025, 4) 
+      ),
+      aes(x=optimizer, y=max_val),
+      size=2.5, fill='gold1',  
+      col='gray30', stroke=1.5, 
+      pch=23
+      ) +
+  facet_wrap(~type_loss, scales = "free", 
+             nrow = 1, labeller = label_bquote(cols=.(pars_labs))) +
+  theme_bw() + ylab("normalized loss") +
+  xlab(bquote(mu)) + ylim(0, 1.175) + 
+  theme(
+    legend.position = "top",
+    legend.title = element_blank(),strip.background = element_rect(
+      color="black", fill="whitesmoke", size=.5,
+      linetype="solid")) +
+  scale_color_manual(values = c("#66E066",
+                                "royalblue1"))
+
+g1
+
+
+```
+
+#### Smoothed losses
+
+```{r}
+
+i <- 5
+seq_theta_loc <- seq(2.1, 2.8, length.out=50)
+
+bw <- npregbw(arr_true_likelihood_Y[i,]~seq_theta_loc)
+smoothed_likelihood <- predict(
+  npreg(arr_true_likelihood_Y[i,]~seq_theta_loc, bw=bw$bw))
+
+bw <- npregbw(arr_curve_MHDE[i,]~seq_theta_loc)
+smoothed_MHDE <- predict(
+  npreg(arr_curve_MHDE[i,]~seq_theta_loc, bw=bw$bw))
+
+bw <- npregbw(arr_curve_MDPD[i,]~seq_theta_loc)
+smoothed_MDPD <- predict(
+  npreg(arr_curve_MDPD[i,]~seq_theta_loc, bw=bw$bw))
+
+bw <- npregbw(arr_curve_MMD[i,]~seq_theta_loc, regtype='ll')
+smoothed_MMD <- predict(npreg(bw))
+
+plot(seq_theta_loc, smoothed_MMD, type='l', lwd=2)
+lines(seq_theta_loc, arr_curve_MMD[i,])
+
+```
+
+```{r}
+
+# arr_coverage_MMD
+true_theta_loc <- true_mu
+  
+pars_labs <- c(bquote("\u2113"[theta]), 
+               bquote(-L[2]^2~"("~p[theta]~","~p~")"), 
+               bquote(-H^2~"("~p[theta]~","~p~")"), 
+               bquote(-MMD^2~"("~p[theta]~","~p~")"))
+
+
+marg_cs <- 0.01
+df_results_loss <- data.frame(
+  "loss"= c(
+    smoothed_likelihood, 
+    -smoothed_MHDE, 
+    -smoothed_MDPD, 
+    -smoothed_MMD
+    ),
+  "type_loss" = rep(
+    c("log-likelihood", "MHDE", 
+      "MDPD", "MMD"), each=length(seq_theta_loc)),
+  "theta"=rep(seq_theta_loc, 4)
+) %>% group_by(type_loss) %>%
+  mutate(norm_loss = (loss-min(loss))/(max(loss)-min(loss)))
+
+g1 <- df_results_loss %>%
+  ggplot() +
+  geom_vline(xintercept = true_theta_loc, col='indianred1', lwd=1.5)+ 
+  geom_line(aes(x=theta, y=norm_loss), lwd=1.5) +
+  geom_segment(data=data.frame(
+    l_end = c(
+      arr_CI_loglik[i,1],
+      arr_CI_MHDE[i,1],
+      arr_CI_MDPD[i,1],
+      arr_CI_MMD[i,1],
+      arr_CI_RUI_MHDE[i,1],
+      arr_CI_RUI_MDPD[i,1],
+      arr_CI_RUI_MMD[i,1])-marg_cs,
+    u_end = c(
+      arr_CI_loglik[i,2],
+      arr_CI_MHDE[i,2],
+      arr_CI_MDPD[i,2],
+      arr_CI_MMD[i,2],
+      arr_CI_RUI_MHDE[i,2],
+      arr_CI_RUI_MDPD[i,2],
+      arr_CI_RUI_MMD[i,2]
+      )+marg_cs,
+    type_loss = c(
+      "log-likelihood",
+      rep(c("MHDE", "MDPD", "MMD"), 2)), 
+    type_CS = rep(c("Asympt. approximation", "relative fit"), c(4, 3)),
+    max_val = c(rep(1.1, 4), rep(1.175, 3)) 
+    ),
+    aes(x=l_end, xend=u_end, y=max_val, yend=max_val, col=type_CS), 
+    lwd=3.) +
+  geom_point(data=data.frame(
+      optimizer = c(
+        seq_theta_loc[which.max(arr_true_likelihood_Y[i,])],
+        seq_theta_loc[which.min(arr_curve_MHDE[i,])],
+        seq_theta_loc[which.min(arr_curve_MDPD[i,])],
+        seq_theta_loc[which.min(arr_curve_MMD[i,])]),
+      type_loss = c(
+        "log-likelihood", "MHDE", "MDPD", "MMD"), 
+      max_val = rep(1.00, 4) 
+      ),
+      aes(x=optimizer, y=max_val),
+      size=4, fill='gold1',  
+      col='black', stroke=1.5, 
+      pch=23
+      ) +
+  facet_wrap(~type_loss, scales = "free", 
+             nrow = 1, labeller = label_bquote(cols=.(pars_labs))) +
+  theme_bw() + ylab("normalized loss") +
+  xlab(bquote(mu)) + ylim(0, 1.175) + 
+  theme(
+    legend.position = "top",
+    legend.title = element_blank(),strip.background = element_rect(
+      color="black", fill="whitesmoke", size=.5,
+      linetype="solid")) +
+  scale_color_manual(values = c("#66E066",
+                                "royalblue1"))
+
+g1
+
+
+
+```
+
+### Scale
+
+
+```{r}
+
+seq_theta_scale <- seq(.75, 2., length.out=61) 
+true_theta_scale <- true_sigma
+pars_labs <- c(bquote("\u2113"[theta]), 
+               bquote(-L[2]^2~"("~p[theta]~","~p~")"), 
+               bquote(-H^2~"("~p[theta]~","~p~")"), 
+               bquote(-MMD^2~"("~p[theta]~","~p~")"))
+
+i <- 40
+
+bw <- npregbw(
+  arr_true_likelihood_Y_scale[i,]~seq_theta_scale)
+smoothed_likelihood <- predict(npreg(bw))
+plot(seq_theta_scale, smoothed_likelihood)
+lines(seq_theta_scale, arr_true_likelihood_Y_scale[i,])
+
+bw <- npregbw(
+  arr_curve_MHDE_scale[i,]~seq_theta_scale,
+  regtype='ll')
+smoothed_MHDE <- predict(
+  npreg(bw))
+plot(seq_theta_scale, smoothed_MHDE)
+lines(seq_theta_scale, arr_curve_MHDE_scale[i,])
+
+bw <- npregbw(
+  arr_curve_MDPD_scale[i,]~seq_theta_scale,
+  regtype='ll')
+smoothed_MDPD <- predict(
+  npreg(bw))
+plot(seq_theta_scale, smoothed_MDPD)
+lines(seq_theta_scale, arr_curve_MDPD_scale[i,])
+
+bw <- npregbw(arr_curve_MMD_scale[i,]~seq_theta_scale, regtype='ll')
+smoothed_MMD <- predict(npreg(bw))
+
+plot(seq_theta_scale, smoothed_MMD, type='l', lwd=2)
+lines(seq_theta_scale, arr_curve_MMD_scale[i,])
+
+
+```
+
+
+```{r}
+
+# arr_coverage_MMD
+marg_cs <- 0.04
+df_results_loss <- data.frame(
+  "loss"= c(
+    arr_true_likelihood_Y_scale[i,], 
+    -arr_curve_MHDE_scale[i,], 
+    -arr_curve_MDPD_scale[i,], 
+    -arr_curve_MMD_scale[i,]
+    ),
+  "type_loss" = rep(
+    c("log-likelihood", "MHDE", 
+      "MDPD", "MMD"
+      ), each=length(seq_theta_scale)),
+  "theta"=rep(seq_theta_scale, 4)
+) %>% group_by(type_loss) %>%
+  mutate(norm_loss = (loss-min(loss))/(max(loss)-min(loss)))
+
+g2 <- df_results_loss %>%
+  ggplot() +
+  geom_vline(xintercept = true_theta_scale, col='indianred1', lwd=1.5)+ 
+  geom_point(aes(x=theta, y=norm_loss)) +
+  geom_line(aes(x=theta, y=norm_loss)) +
+  geom_segment(data=data.frame(
+    l_end = c(
+      arr_CI_loglik_scale[i,1],
+      arr_CI_MHDE_scale[i,1],
+      arr_CI_MDPD_scale[i,1],
+      arr_CI_MMD_scale[i,1],
+      arr_CI_RUI_MHDE_scale[i,1],
+      arr_CI_RUI_MDPD_scale[i,1],
+      arr_CI_RUI_MMD_scale[i,1]
+      )-marg_cs,
+    u_end = c(
+      arr_CI_loglik_scale[i,2],
+      arr_CI_MHDE_scale[i,2],
+      arr_CI_MDPD_scale[i,2],
+      arr_CI_MMD_scale[i,2],
+      arr_CI_RUI_MHDE_scale[i,2],
+      arr_CI_RUI_MDPD_scale[i,2],
+      arr_CI_RUI_MMD_scale[i,2]
+      )+marg_cs,
+    type_loss = c(
+      "log-likelihood",
+      rep(c("MHDE", "MDPD", "MMD"
+            ), 2)), 
+    type_CS = rep(
+      c("Asympt. approximation", "relative fit"), c(4, 3)),
+    max_val = c(rep(1.1, 4), rep(1.175, 3)) 
+    ),
+    aes(x=l_end, xend=u_end, y=max_val, 
+        yend=max_val, col=type_CS), lwd=3.) +
+  geom_point(data=data.frame(
+      optimizer = c(
+        seq_theta_scale[which.max(arr_true_likelihood_Y_scale[i,])],
+        seq_theta_scale[which.min(arr_curve_MHDE_scale[i,])],
+        seq_theta_scale[which.min(arr_curve_MDPD_scale[i,])],
+        seq_theta_scale[which.min(arr_curve_MMD_scale[i,])]
+        ),
+      type_loss = c(
+        "log-likelihood", "MHDE", "MDPD", "MMD"
+        ), 
+      max_val = rep(1.025, 4) 
+      ),
+      aes(x=optimizer, y=max_val),
+      size=2.5, fill='gold1',  col='gray30', 
+      stroke=1.5, pch=23
+      ) +
+  facet_wrap(~type_loss, scales = "free", 
+             nrow = 1, labeller = label_bquote(cols=.(pars_labs))) +
+  theme_bw() + ylab("normalized loss") +
+  xlab(bquote(sigma)) + ylim(0, 1.175) + 
+  theme(
+    legend.position = "top",
+    legend.title = element_blank(),strip.background = element_rect(
+      color="black", fill="whitesmoke", size=.5,
+      linetype="solid")) +
+  scale_color_manual(values = c("#66E066", "royalblue1"))
+
+g2
+ 
+
+# arr_coverage_MMD
+marg_cs <- 0.04
+df_results_loss <- data.frame(
+  "loss"= c(
+    smoothed_likelihood, 
+    -smoothed_MHDE, 
+    -smoothed_MDPD, 
+    -smoothed_MMD
+    ),
+  "type_loss" = rep(
+    c("log-likelihood", "MHDE", 
+      "MDPD", "MMD"
+      ), each=length(seq_theta_scale)),
+  "theta"=rep(seq_theta_scale, 4)
+) %>% group_by(type_loss) %>%
+  mutate(norm_loss = (loss-min(loss))/(max(loss)-min(loss)))
+
+g2 <- df_results_loss %>%
+  ggplot() +
+  geom_vline(xintercept = true_theta_scale, col='indianred1', lwd=1.5)+ 
+  geom_line(aes(x=theta, y=norm_loss), lwd=1.5) +
+  geom_segment(data=data.frame(
+    l_end = c(
+      arr_CI_loglik_scale[i,1],
+      arr_CI_MHDE_scale[i,1],
+      arr_CI_MDPD_scale[i,1],
+      arr_CI_MMD_scale[i,1],
+      arr_CI_RUI_MHDE_scale[i,1],
+      arr_CI_RUI_MDPD_scale[i,1],
+      arr_CI_RUI_MMD_scale[i,1]
+      )-marg_cs,
+    u_end = c(
+      arr_CI_loglik_scale[i,2],
+      arr_CI_MHDE_scale[i,2],
+      arr_CI_MDPD_scale[i,2],
+      arr_CI_MMD_scale[i,2],
+      arr_CI_RUI_MHDE_scale[i,2],
+      arr_CI_RUI_MDPD_scale[i,2],
+      arr_CI_RUI_MMD_scale[i,2]
+      )+marg_cs,
+    type_loss = c(
+      "log-likelihood",
+      rep(c("MHDE", "MDPD", "MMD"
+            ), 2)), 
+    type_CS = rep(
+      c("Asympt. approximation", "relative fit"), c(4, 3)),
+    max_val = c(rep(1.1, 4), rep(1.175, 3)) 
+    ),
+    aes(x=l_end, xend=u_end, y=max_val, 
+        yend=max_val, col=type_CS), lwd=3.) +
+  geom_point(data=data.frame(
+      optimizer = c(
+        seq_theta_scale[
+          which.max(smoothed_likelihood)],
+        seq_theta_scale[
+          which.min(smoothed_MHDE)],
+        seq_theta_scale[
+          which.min(smoothed_MDPD)],
+        seq_theta_scale[
+          which.min(smoothed_MMD)]
+        ),
+      type_loss = c(
+        "log-likelihood", "MHDE", "MDPD", "MMD"
+        ), 
+      max_val = rep(1.00, 4) 
+      ),
+      aes(x=optimizer, y=max_val),
+      size=4, fill='gold1',  
+      col='black', stroke=1.5, 
+      pch=23
+      ) +
+  facet_wrap(~type_loss, scales = "free", 
+             nrow = 1, labeller = label_bquote(cols=.(pars_labs))) +
+  theme_bw() + ylab("normalized loss") +
+  xlab(bquote(sigma)) + ylim(0, 1.175) + 
+  theme(
+    legend.position = "top",
+    legend.title = element_blank(),strip.background = element_rect(
+      color="black", fill="whitesmoke", size=.5,
+      linetype="solid")) +
+  scale_color_manual(values = c("#66E066",
+                                "royalblue1"))
+
+g2
+
+
+```
+
+# Table 1 results
+
+
+## Gaussian mean parameter
+### Confidence set coverage  over repetitions
+
+```{r}
+
+print("Coverage")
+arr_coverage_loglik <- true_mu >= arr_CI_loglik[,1] & true_mu <= arr_CI_loglik[,2]
+n_used <- length(arr_coverage_loglik)
+
+print("loglik loc")  
+mean(arr_coverage_loglik)
+mean(arr_coverage_loglik)+c(-2,2)*sd(arr_coverage_loglik)/sqrt(n_used)
+
+print("MHDE loc")  
+mean(arr_coverage_MHDE)
+mean(arr_coverage_MHDE)+c(-2,2)*sd(
+  arr_coverage_MHDE)/sqrt(n_used)
+
+print("MDPD loc")
+mean(arr_coverage_MDPD)
+mean(arr_coverage_MDPD)+c(-2,2)*sd(arr_coverage_MDPD)/sqrt(n_used)
+
+print("MMD loc")
+mean(arr_coverage_MMD)
+mean(arr_coverage_MMD)+c(-2,2)*sd(
+  arr_coverage_MMD)/sqrt(n_used)
+
+print("Length")
+
+print("loglik loc")  
+mean(arr_CI_length_loglik)
+mean(arr_CI_length_loglik)+c(-2,2)*sd(arr_CI_length_loglik)/sqrt(n_used)
+
+print("MHDE loc")
+mean(arr_CI_length_MHDE)
+mean(arr_CI_length_MHDE)+c(-2,2)*sd(arr_CI_length_MHDE)/sqrt(n_used)
+
+print("MDPD loc")
+mean(arr_CI_length_MDPD)
+mean(arr_CI_length_MDPD)+c(-2,2)*sd(
+  arr_CI_length_MDPD)/sqrt(n_used)
+
+print("MMD loc")
+mean(arr_CI_length_MMD)
+mean(arr_CI_length_MMD)+c(-2,2)*sd(
+  arr_CI_length_MMD)/sqrt(n_used)
+
+print("SCALE")
+print("Coverage")
+
+arr_coverage_loglik_scale <- true_theta_scale >= arr_CI_loglik_scale[,1] & true_theta_scale <= arr_CI_loglik_scale[,2]
+
+print("Loglik")
+mean(arr_coverage_loglik_scale)
+mean(arr_coverage_loglik_scale) +2*c(-1,1)*sd(arr_coverage_loglik_scale)/sqrt(n_used) 
+
+print("MHDE")
+mean(arr_coverage_MHDE_scale)
+mean(arr_coverage_MHDE_scale)+ 2*c(-1,1)*sd(arr_coverage_MHDE_scale)/sqrt(n_used) 
+
+print("MDPD")
+mean(arr_coverage_MDPD_scale)
+mean(arr_coverage_MDPD_scale)+ 2*c(-1,1)*sd(arr_coverage_MDPD_scale)/sqrt(n_used)
+
+print("MMD")
+mean(arr_coverage_MMD_scale)
+mean(arr_coverage_MMD_scale)+ 2*c(-1,1)*sd(arr_coverage_MMD_scale)/sqrt(n_used)
+
+
+print("Length")
+print("Loglik")
+mean(arr_CI_length_loglik_scale)
+mean(arr_CI_length_loglik_scale) +2*c(-1,1)*sd(arr_CI_length_loglik_scale)/sqrt(n_used)
+
+print("MHDE")
+mean(arr_CI_length_MHDE_scale)
+mean(arr_CI_length_MHDE_scale)+ 2*c(-1,1)*sd(arr_CI_length_MHDE_scale)/sqrt(n_used)
+
+print("MDPD")
+mean(arr_CI_length_MDPD_scale)
+mean(arr_CI_length_MDPD_scale)+ 2*c(-1,1)*sd(arr_CI_length_MDPD_scale)/sqrt(n_used)
+
+print("MMD")
+mean(arr_CI_length_MMD_scale)
+mean(arr_CI_length_MMD_scale)+ 2*c(-1,1)*sd(arr_CI_length_MMD_scale)/sqrt(n_used)
+
+```
+
+## Gaussian standard deviation parameter
+### Confidence set coverage  over repetitions
+
+```{r}
+
+n_used <- length(arr_coverage_RUI_MDPD)
+
+mean(arr_coverage_RUI_MDPD)
+mean(arr_coverage_RUI_MDPD)+c(-2,2)*sd(arr_coverage_RUI_MDPD)/sqrt(n_used)
+
+mean(arr_coverage_RUI_MHDE)
+mean(arr_coverage_RUI_MHDE)+c(-2,2)*sd(
+  arr_coverage_RUI_MHDE)/sqrt(n_used)
+
+mean(arr_coverage_RUI_MMD)
+mean(arr_coverage_RUI_MMD)+c(-2,2)*sd(
+  arr_coverage_RUI_MMD)/sqrt(n_used)
+
+
+mean(arr_CI_length_RUI_MHDE)
+mean(arr_CI_length_RUI_MHDE)+c(-2,2)*sd(arr_CI_length_RUI_MHDE)/sqrt(n_used)
+
+mean(arr_CI_length_RUI_MDPD)
+mean(arr_CI_length_RUI_MDPD)+c(-2,2)*sd(
+  arr_CI_length_RUI_MDPD)/sqrt(n_used)
+
+mean(arr_CI_length_RUI_MMD)
+mean(arr_CI_length_RUI_MMD)+c(-2,2)*sd(
+  arr_CI_length_RUI_MMD)/sqrt(n_used)
+
+
+mean(arr_coverage_RUI_MDPD_scale)
+mean(arr_coverage_RUI_MDPD_scale)+ 2*c(-1,1)*sd(arr_coverage_RUI_MDPD_scale)/sqrt(n_used)
+
+mean(arr_coverage_RUI_MHDE_scale)
+mean(arr_coverage_RUI_MHDE_scale)+ 2*c(-1,1)*sd(arr_coverage_RUI_MHDE_scale)/sqrt(n_used) 
+
+mean(arr_coverage_RUI_MMD_scale)
+mean(arr_coverage_RUI_MMD_scale)+ 2*c(-1,1)*sd(arr_coverage_RUI_MMD_scale)/sqrt(n_used)
+
+
+mean(arr_CI_length_RUI_MHDE_scale)
+mean(arr_CI_length_RUI_MHDE_scale)+ 2*c(-1,1)*sd(arr_CI_length_RUI_MHDE_scale)/sqrt(n_used)
+
+mean(arr_CI_length_RUI_MDPD_scale)
+mean(arr_CI_length_RUI_MDPD_scale)+ 2*c(-1,1)*sd(arr_CI_length_RUI_MDPD_scale)/sqrt(n_used)
+
+mean(arr_CI_length_RUI_MMD_scale)
+mean(arr_CI_length_RUI_MMD_scale)+ 2*c(-1,1)*sd(arr_CI_length_RUI_MMD_scale)/sqrt(n_used)
+
+```
+
+
+

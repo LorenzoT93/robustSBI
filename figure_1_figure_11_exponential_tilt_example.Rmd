@@ -1,0 +1,2529 @@
+---
+title: "Exponential tilt"
+author: "Lorenzo Tomaselli"
+date: "2025-07-16"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+
+library(dplyr)
+library(tidyverse)
+library(MASS)
+library(pracma)
+library(patchwork)
+library(nloptr)
+
+```
+
+```{r}
+
+# Define functions for density ratio estimation adapted from
+# github.com/hoxo-m/densratio
+K_gaussian <- function(x, ci, sigma){
+  
+  t(sapply(1:length(x), function(i){
+    exp(-(x[i]-ci)^2/(2*sigma^2))
+    }))
+  
+}
+
+functions_LS_ratio_estimation <- function(
+    xn, xd, sigma, b=100, 
+    sample_cntr = T, 
+    sample_num = T, sample_mix = F,
+    min_center=-10, 
+    max_center=10, 
+    vec_centers = NULL, add_extr = F){
+  
+  b <- min(b, length(xn))
+  
+  if(sample_cntr){
+    if(sample_num){
+      sample_d <- xn
+    }else if(sample_mix){
+      
+      sample_d <- c(xn, xd)
+    
+    }else{
+      
+      sample_d <- xd
+    
+    }
+    
+    ci <- sample(sample_d, b)
+    
+    if(add_extr) ci <- c(min_center, ci, max_center)
+    
+  }else if(is.null(vec_centers)){
+    
+    ci <- seq(min(xn, xd, min_center,na.rm = T), 
+              max(xn, xd, max_center,na.rm = T), length.out=b)
+    
+  }else{
+    
+    ci <- vec_centers
+    
+    if(add_extr) ci <- c(
+      min_center, ci, max_center)
+    
+    b <- length(vec_centers)
+  }
+  
+  phi_n <- K_gaussian(xn, ci, sigma)
+  phi_d <- K_gaussian(xd, ci, sigma)
+  
+  return(list(
+    H = t(phi_d) %*% phi_d/length(xd),
+    h = apply(phi_n, 2, mean),
+    Xn = phi_n,
+    Xd = phi_d, 
+    ci = ci
+  ))
+}
+
+#' Functions for polynomial transformation (raw and orthonormal basis)
+poly_raw <- function(x, pow, init_pow=3){
+  poly(x, pow, raw=T)[,init_pow:pow]
+}
+
+poly_orth <- function(x, pow, init_pow=3){
+  poly(x, pow, raw=F)[,init_pow:pow]
+}
+
+#' Define the MDPD (Note: gamma_val=1, is the L2 loss) loss function 
+#' for the exponential tilt model
+MDPD_loss_efficient <- function(
+    b_p, list_x, list_bx,
+    theta, 
+    center_ker,
+    val_sigma_ker,
+    value_terms,
+    center_ker_obs,
+    val_sigma_ker_obs,
+    value_terms_obs,
+    init_pow=3, pow_tilt=4,
+    fctr_mltp=4, sigma_val = 2,
+    theta_g=2, sigma_g = 2,
+    trim_val =.001,
+    gamma_val = 1,
+    dist_fct="normal"){
+
+  xg <- list_x[[1]]
+  y <- list_x[[2]]
+  xt <- list_x[[3]]
+
+  N <- min(length(xg),
+           length(xt)
+           )
+  
+  b_Xg <- poly_raw(xg, init_pow = init_pow,
+                   pow=pow_tilt)
+  b_Y <- poly_raw(y, init_pow = init_pow,
+                  pow=pow_tilt)
+  
+  b_Xt <- poly_raw(xt, init_pow = init_pow,
+                   pow=pow_tilt)
+
+  const_theta <- mean(exp(b_Xt %*% b_p))
+  
+  weights_beta_t <- exp(b_Xt[1:N,] %*% b_p)
+  
+  weights_beta_t <- weights_beta_t/sum(
+    weights_beta_t)
+  weights_beta_t[
+    is.na(weights_beta_t)] <- 0
+  
+  idx_resample <- sample(
+    1:N, N, replace = T,
+    prob = weights_beta_t)
+  
+  xbt <- xt[idx_resample]
+    
+  b_Xbt <- b_Xt[idx_resample,]
+  
+  if(dist_fct=="normal"){
+
+    g_xbt <- dnorm(
+      xbt, mean = theta_g,
+      sd=sigma_g)
+
+    g_y <- dnorm(
+      y, mean = theta_g,
+      sd=sigma_g)
+    
+    g_xg <- dnorm(
+      xg[1:N], mean = theta_g,
+      sd=sigma_g)
+
+  }else if(dist_fct=="beta"){
+
+    dens_eval_t1 <- dbeta(
+      xbt, shape1 = theta_g,
+      shape2 = theta_g)
+
+    dens_eval_t2 <- dbeta(
+      xbt, shape1 = theta_g,
+      shape2 = theta_g)
+
+    dens_eval_t3 <- dbeta(
+      xg[1:N], shape1 = theta_g,
+      shape2 = theta_g)
+
+  }
+  
+  s_xbt <- (K_gaussian(
+    xbt, center_ker, val_sigma_ker
+    ) %*% value_terms)*c(
+      (exp(b_Xbt %*% b_p)/const_theta))
+  
+  s_y <- (K_gaussian(
+    y, center_ker, val_sigma_ker
+    ) %*% value_terms)*c(
+      (exp(b_Y %*% b_p)/const_theta))
+  
+  s_xg <- (K_gaussian(
+    xg[1:N], center_ker, val_sigma_ker
+    ) %*% value_terms)*c(
+      (exp(b_Xg[1:N,] %*% b_p)/const_theta))
+  
+  r_xbt <- (K_gaussian(
+    xbt, center_ker_obs, val_sigma_ker_obs
+    ) %*% value_terms_obs)
+  
+  r_xg <- (K_gaussian(
+    xg[1:N], center_ker_obs, val_sigma_ker_obs
+    ) %*% value_terms_obs)
+  
+  t1 <- (1+gamma_val)*((s_xbt*g_xbt)^gamma_val)
+  t2 <- -gamma_val*(1+1/gamma_val)*(r_xbt*(s_xbt^(gamma_val-1))*(g_xbt^gamma_val))
+  t3 <- -(1+1/gamma_val)*((s_y*g_y)^gamma_val)
+  t4 <- -gamma_val*((g_xg^gamma_val)*(s_xg)^(gamma_val+1))
+  t5 <- +gamma_val*(1+1/gamma_val)*(r_xg*(s_xg^gamma_val)*g_xg)
+  
+  MDPD_loss <- mean(t1)+mean(t2)+mean(t3)+mean(t4)+mean(t5)
+
+  return(MDPD_loss)
+
+}
+
+# Define the efficient MDPD loss matrix
+MDPD_loss_efficient_matrix <- function(
+    b_p, list_x, list_bx,
+    theta, 
+    center_ker,
+    val_sigma_ker,
+    value_terms,
+    center_ker_obs,
+    val_sigma_ker_obs,
+    value_terms_obs,
+    init_pow=3, pow_tilt=4,
+    fctr_mltp=4, sigma_val = 2,
+    theta_g=2, sigma_g = 2,
+    trim_val =.001,
+    gamma_val = 1,
+    dist_fct="normal"){
+
+  xg <- list_x[[1]]
+  y <- list_x[[2]]
+  xt <- list_x[[3]]
+
+  # print(b_p)
+  
+  N <- min(length(xg),
+           length(xt),
+           length(y)
+           )
+  
+  b_Xg <- poly_raw(xg, init_pow = init_pow,
+                   pow=pow_tilt)
+  b_Y <- poly_raw(y, init_pow = init_pow,
+                  pow=pow_tilt)
+  
+  b_Xt <- poly_raw(xt, init_pow = init_pow,
+                   pow=pow_tilt)
+
+  const_theta <- mean(exp(b_Xt %*% b_p))
+  
+  weights_beta_t <- exp(b_Xt[1:N,] %*% b_p)
+  
+  weights_beta_t <- weights_beta_t/sum(
+    weights_beta_t)
+  weights_beta_t[
+    is.na(weights_beta_t)] <- 0
+  
+  idx_resample <- sample(
+    1:N, N, replace = T,
+    # 1:sum(bool_x2), sum(bool_x2), replace = T,
+    prob = weights_beta_t)
+  
+  xbt <- xt[idx_resample]
+  #x2[bool_x2][idx_resample]
+    
+  b_Xbt <- b_Xt[idx_resample,]
+  
+  if(dist_fct=="normal"){
+
+    g_xbt <- dnorm(
+      xbt[1:N], mean = theta_g,
+      sd=sigma_g)
+
+    g_y <- dnorm(
+      y[1:N], mean = theta_g,
+      sd=sigma_g)
+    
+    g_xg <- dnorm(
+      xg[1:N], mean = theta_g,
+      sd=sigma_g)
+
+  }else if(dist_fct=="beta"){
+
+    dens_eval_t1 <- dbeta(
+      xbt[1:N], shape1 = theta_g,
+      shape2 = theta_g)
+
+    dens_eval_t2 <- dbeta(
+      xbt[1:N], shape1 = theta_g,
+      shape2 = theta_g)
+
+    dens_eval_t3 <- dbeta(
+      xg[1:N], shape1 = theta_g,
+      shape2 = theta_g)
+
+  }
+  
+  s_xbt <- (K_gaussian(
+    xbt[1:N], center_ker, val_sigma_ker
+    ) %*% value_terms)*c(
+      (exp(b_Xbt[1:N,] %*% b_p)/const_theta))
+  
+  s_y <- (K_gaussian(
+    y[1:N], center_ker, val_sigma_ker
+    ) %*% value_terms)*c(
+      (exp(b_Y[1:N,] %*% b_p)/const_theta))
+  
+  s_xg <- (K_gaussian(
+    xg[1:N], center_ker, val_sigma_ker
+    ) %*% value_terms)*c(
+      (exp(b_Xg[1:N,] %*% b_p)/const_theta))
+  
+  r_xbt <- (K_gaussian(
+    xbt[1:N], center_ker_obs, val_sigma_ker_obs
+    ) %*% value_terms_obs)
+  
+  r_xg <- (K_gaussian(
+    xg[1:N], center_ker_obs, val_sigma_ker_obs
+    ) %*% value_terms_obs)
+  
+  t1 <- (1+gamma_val)*((s_xbt*g_xbt)^gamma_val)
+  t2 <- -gamma_val*(1+1/gamma_val)*(r_xbt*(s_xbt^(gamma_val-1))*(g_xbt^gamma_val))
+  t3 <- -(1+1/gamma_val)*((s_y*g_y)^gamma_val)
+  t4 <- -gamma_val*((g_xg^gamma_val)*(s_xg)^(gamma_val+1))
+  t5 <- +gamma_val*(1+1/gamma_val)*(r_xg*(s_xg^gamma_val)*g_xg)
+  
+  MDPD_loss <- t1+t2+t3+t4+t5
+
+  return(MDPD_loss)
+
+}
+
+# Define the Hellinger discrepancy loss function
+hellinger_distance_loss <- function(
+    b_p, list_x, list_bx, 
+    theta, center_ker_r, 
+    val_sigma_ker_r, value_terms_r,
+    center_ker_s, val_sigma_ker_s, value_terms_s,
+    tol_thr = 10, 
+    bool_thr=F, sigma_val=2, 
+    init_pow=3, pow_tilt=4, s=5, fixed_coef=F, 
+    trimming=T, 
+    trim_value_up = 2, 
+    trim_value_down = .05){
+  
+  x1 <- list_x[[1]]
+  x2 <- list_x[[2]]
+  
+  bx1 <- list_bx[[1]]
+  bx2 <- list_bx[[2]]
+  
+  if(fixed_coef){
+    b_p <- b_p*c(1, -1/s)
+  }
+  
+  idx_set_intersect <- rep(T, length(x2))
+  
+  weights_beta_t <- ifelse(
+    idx_set_intersect, 
+    exp(
+    bx2 %*% b_p
+    ), 0)
+  
+  c_theta_beta <- mean(exp(
+    bx2[idx_set_intersect,] %*% b_p))
+  
+  weights_beta_t <- weights_beta_t/sum(
+    weights_beta_t)
+  weights_beta_t[is.na(weights_beta_t)] <- 0
+  
+  idx_resample <- sample(
+    1:length(x2), length(x1), replace = T,
+    prob = weights_beta_t)
+  
+  xbt <- x2[idx_resample]
+  
+  b_xbt <- bx2[idx_resample,]
+  
+  r_hat_x1 <- (
+    K_gaussian(
+      x1, center_ker_r, val_sigma_ker_r
+      ) %*% value_terms_r
+    )
+  
+  r_hat_xbt <- (
+    K_gaussian(
+      xbt, center_ker_r, 
+      val_sigma_ker_r) %*% value_terms_r
+    )
+  
+  s_theta_hat_x1 <- (
+    K_gaussian(
+      x1, center_ker_s, val_sigma_ker_s
+      ) %*% value_terms_s
+    )
+  
+  s_theta_hat_xbt <- (
+    K_gaussian(xbt, center_ker_s, val_sigma_ker_s
+               ) %*% value_terms_s
+    )
+  
+  t1 <- sqrt(
+    (s_theta_hat_x1)
+    /(r_hat_x1)*c(
+      exp((bx1 %*% b_p)
+          )/c_theta_beta))
+  
+  t2 <- sqrt(
+    (r_hat_xbt)/(s_theta_hat_xbt)*c(
+      c_theta_beta/exp(b_xbt %*% b_p)))
+  
+  if(trimming){
+    
+      t1[c(r_hat_x1) < trim_value_up] <- 0
+      t2[c((s_theta_hat_xbt)*c(
+        c_theta_beta/exp(b_xbt %*% b_p))) < trim_value_up] <- 0
+      
+  }
+  
+  out <- 2-2*(mean(t1/2, na.rm=T) 
+              + mean(t2/2, na.rm=T))
+  
+  return(out)
+}
+
+# Define the Hellinger distance matrix
+hellinger_distance_matrix <- function(
+    b_p, list_x, list_bx, 
+    theta, center_ker_r, 
+    val_sigma_ker_r, value_terms_r,
+    center_ker_s, val_sigma_ker_s, value_terms_s,
+    tol_thr = 10, 
+    bool_thr=F, sigma_val=2, 
+    init_pow=3, pow_tilt=4, s=5, fixed_coef=F, 
+    trimming=T, trim_value_up = 2,
+    trim_value_down=.05){
+  
+  x1 <- list_x[[1]]
+  x2 <- list_x[[2]]
+  
+  bx1 <- list_bx[[1]]
+  bx2 <- list_bx[[2]]
+  
+  if(fixed_coef){
+    b_p <- b_p*c(1, -1/s)
+  }
+  
+  idx_set_intersect <- rep(T, length(x2))
+  
+  weights_beta_t <- ifelse(
+    idx_set_intersect, 
+    exp(
+    bx2 %*% b_p
+    ), 0)
+  
+  c_theta_beta <- mean(exp(
+    bx2[idx_set_intersect,] %*% b_p))
+  
+  weights_beta_t <- weights_beta_t/sum(weights_beta_t)
+   weights_beta_t[is.na(weights_beta_t)] <- 0
+  
+  idx_resample <- sample(
+    1:length(x2), length(x1), replace = T,
+    prob = weights_beta_t)
+  
+  xbt <- x2[idx_resample]
+  
+  b_xbt <- bx2[idx_resample,]
+    
+  r_hat_x1 <- (
+    K_gaussian(
+      x1, center_ker_r, val_sigma_ker_r
+      ) %*% value_terms_r
+    )
+  
+  r_hat_xbt <- (
+    K_gaussian(
+      xbt, center_ker_r, val_sigma_ker_r
+      ) %*% value_terms_r
+    )
+  
+  s_theta_hat_x1 <- (
+    K_gaussian(
+      x1, center_ker_s, val_sigma_ker_s
+      ) %*% value_terms_s
+    )
+  
+  s_theta_hat_xbt <- (
+    K_gaussian(
+      xbt, center_ker_s, val_sigma_ker_s
+      ) %*% value_terms_s)
+  
+  t1 <- sqrt((s_theta_hat_x1)
+             /(r_hat_x1)*c(
+               exp((bx1 %*% b_p)
+                   )/c_theta_beta))
+  
+  t2 <- sqrt(
+    (r_hat_xbt)/(s_theta_hat_xbt)*c(
+      c_theta_beta/exp(b_xbt %*% b_p)))
+  
+  if(trimming){
+    # t1[t1 > trim_value_up] <- trim_value_up
+    # t1[t1 < trim_value_down] <- trim_value_down
+    # t2[t2 > trim_value_up] <- trim_value_up
+    # t2[t2 < trim_value_down] <- trim_value_down
+    
+    # t1[c(r_hat_x1) < 0.05] <- 0
+    # t2[c(s_theta_hat_xbt) < .05] <- 0
+    t1[c(r_hat_x1) < trim_value_up] <- 0
+    t2[c((s_theta_hat_xbt)*c(
+        c_theta_beta/exp(b_xbt %*% b_p))) < trim_value_up] <- 0
+      
+  }
+  
+  N <- min(length(t1), length(t2))
+  
+  out <- 2-2*(t1[1:N]/2 + t2[1:N]/2)
+  
+  return(out)
+}
+
+#' Define likelihood function for the gaussian mean
+likelihood_gaussian_mean <- function(vec_x, theta_mu, true_sigma=1, log_term = T){
+  likl <- (
+    - sum((vec_x - theta_mu)^2)/(2*true_sigma^2) 
+    - length(vec_x)*log(true_sigma*sqrt(2*pi)))
+  
+  if(!log_term){
+    likl <- log(likl)
+  }
+  
+  return(likl)
+}
+
+```
+
+# Tilted Normal Example
+## Fit exponential tilt
+
+```{r}
+
+alpha_val <- alpha_lev <- 0.05
+
+poly_raw <- function(x, pow, init_pow=3){
+  poly(x, pow, raw=T)[,init_pow:pow]
+}
+
+set.seed(12345)
+
+vec_theta <- vec_theta_L2 <- vec_theta_H <- seq(
+  1, 4, by=.1)
+
+init_pow <- 3
+pow_tilt <- 4
+
+n_t <- length(vec_theta)
+n_t_L2 <- length(vec_theta_L2)
+n_t_H <- length(vec_theta_L2)
+
+idx_vec_theta_L2 <- (
+  round(vec_theta,2) %in% round(vec_theta_L2,2))
+idx_vec_theta_H <- (
+  round(vec_theta,2) %in% round(vec_theta_H,2))
+
+n_s <- 5000
+n_rep <- 50
+m_s <- n_s
+m_c_s <- 5*10e5
+
+sgma <- 2.
+
+true_theta <- 2.5
+
+Z_theta <- rnorm(n_s)
+
+X_theta <- sapply(1:n_t, function(i){
+  Z_theta*sgma + vec_theta[i] 
+})
+
+Z_t_c_likelihood <- rnorm(m_c_s)
+
+X_c_theta_likelihood <- sapply(1:n_t, function(i){
+  Z_t_c_likelihood*sgma + vec_theta[i]
+})
+
+X_theta_L2 <- X_theta[,idx_vec_theta_L2]
+X_theta_H <- X_theta[,idx_vec_theta_H]
+
+set.seed(12)
+
+Z_t_c <- rnorm(m_c_s)
+
+X_c_theta <- sapply(1:n_t_H, function(i){
+  Z_t_c*sgma + vec_theta_H[i]
+})
+
+beta_vec <- true_beta <- c(.025, -.0025)
+
+beta_1_vec <- vec_theta/sgma
+  
+Z0 <- matrix(rnorm(n_s*n_rep), nrow = n_rep)
+X0 <- Z0*sgma + true_theta  
+
+w_obs <- t(sapply(1:n_rep, function(r){
+  exp(poly_raw(X0[r,], 
+           init_pow = init_pow,
+           pow=pow_tilt) %*% beta_vec)
+}))
+    
+mat_Y_obs <- t(sapply(1:n_rep, function(r){
+  sample(
+  X0[r,], n_s, replace = T, prob = w_obs[r,]/sum(w_obs[r,]))
+  }))
+
+Y_obs <- mat_Y_obs[50,]
+
+idx_true <- which.min(abs(true_theta-vec_theta))
+hist(Y_obs, breaks=30, col=alpha('orange', 0.5), 
+     main=bquote(theta==.(vec_theta[idx_true])),
+     xlab="x", 
+     probability = T, ylim=c(0, .25))
+hist(X_theta[,idx_true], col=alpha('blue', 0.5), 
+     add=T, breaks=30, probability = T)
+
+beta_0 <- -log(mean(exp(poly_raw(
+  rnorm(m_c_s, true_theta, sgma), 
+  init_pow = init_pow, pow = pow_tilt
+  ) %*% true_beta)))
+
+```
+
+## Log-lik. NR method
+### Asymptotic CS
+
+```{r, warning=FALSE}
+
+set.seed(123)
+
+rep_arr_est_beta <- array(
+  dim=c(n_rep, n_t, (pow_tilt-init_pow+1)))
+mat_loglik <- array(dim=c(n_rep, n_s, n_t))
+
+for(r in 1:1){# Focus only on firt set of simulated data from the truth (observed data)
+  
+  arr_est_beta <- array(
+    dim=c(n_t, (pow_tilt-init_pow+1)))
+  
+  if(r %% 5 == 0){print(r)}
+  
+  Y_obs <- mat_Y_obs[r,]
+  
+  b_Y <- poly_raw(
+    Y_obs, init_pow=init_pow, pow=pow_tilt)
+  
+  bar_b_Y <- apply(b_Y, 2, sum) #NICE it's a sum!
+    
+  list_gradient_hessian <- list()
+  
+  for(i in 1:n_t){
+    
+    b_X <- poly_raw(
+      X_c_theta_likelihood[,i], 
+      init_pow=init_pow, pow=pow_tilt)
+    b_X[b_X[,1]>10^3 ,1] <- 0 # trimming the distribution tail for the third power
+    bar_b_X <- apply(b_X, 2, mean)
+  
+    opt_results <- nlm(
+        function(bt){-(
+          bt %*% bar_b_Y 
+          - n_s*log(mean(exp((b_X) %*% bt))))},
+        p=rep(0, (pow_tilt-init_pow+1)),
+        print.level = 0,
+        hessian = T,
+        steptol = 1e-6)
+    
+    rep_arr_est_beta[r,i,] <- arr_est_beta[i,] <-  opt_results$estimate
+    
+  }
+  
+  Xtheta_tilt <- sapply(1:n_t, function(i){
+    
+    x <- X_theta[,i]
+    
+    w <- exp(poly_raw(
+      x, init_pow = init_pow,
+      pow=pow_tilt) %*% arr_est_beta[i,]
+    )
+  
+    sample(x, n_s, replace = T, prob=w/sum(w))
+  })
+  
+  df_Xthetabeta_SBI <- data.frame(
+    Xtheta_tilt
+  )
+  
+  colnames(df_Xthetabeta_SBI) <- vec_theta
+  
+  df_Xthetabeta_SBI <- df_Xthetabeta_SBI %>% mutate(
+    sim = 1:n_s) %>%
+    pivot_longer(!sim, values_to = "x", 
+                 names_to = "theta") %>%
+    dplyr::select(-sim) %>%
+    mutate(theta=as.numeric(theta))
+    
+  df_Xthetabeta_SBI <- bind_rows(
+    df_Xthetabeta_SBI %>% mutate(
+      y=rep(1, nrow(df_Xthetabeta_SBI))),
+    df_Xthetabeta_SBI %>% mutate(theta=sample(theta)) %>%
+      mutate(y=rep(0, nrow(df_Xthetabeta_SBI)))
+    )
+  
+  clf <- glm(
+    paste0("y~(poly(x,", 2,
+           ") + poly(theta,", 2,"))^2"), 
+    data=df_Xthetabeta_SBI, 
+    family = "binomial")
+  
+  summary(clf)
+  
+  arr_predict_profile_loglik <- sapply(
+    1:n_t, function(i){
+      p <- predict(
+        clf, newdata=data.frame(
+          x=Y_obs, theta= vec_theta[i]), 
+        type='response')
+      
+      log(p)-log(1-p)
+    })
+  
+    mat_loglik[r,,] <- arr_predict_profile_loglik
+
+}
+
+```
+
+```{r}
+arr_lkl <- apply(arr_predict_profile_loglik, 2, mean)
+g1 <- data.frame(lkl = arr_lkl, theta = vec_theta) %>%
+  ggplot(aes(x=theta, y=lkl)) +
+  geom_vline(xintercept=true_theta, col='indianred1', lwd=2) +
+  geom_line(lwd=1) +
+  geom_point(
+    aes(x=vec_theta[which.max(lkl)], 
+        y=max(lkl)), pch=23, size=4, 
+    fill=alpha('lightgoldenrod1', 2),  
+    col='black', stroke=1.5) + 
+  xlab(bquote(theta)) + ylab(bquote(hat("\u2113")(theta, hat(beta)))) +
+  theme_bw() + ylim(min(arr_lkl), max(arr_lkl)*(-.1))+
+  theme(
+    text = element_text(size=14)
+    )
+
+g1
+
+```
+
+
+```{r}
+
+pars_labs <- c(bquote(beta[1]),bquote(beta[2]))
+
+df_est_beta <- data.frame(
+  cbind(vec_theta, arr_est_beta)) %>% 
+  rename(theta=vec_theta, beta1=V2, beta2=V3) %>%
+  pivot_longer(
+    !theta, names_to = 'coeff', values_to = "value")
+
+df_true_coeff <- data.frame(
+    theta=rep(true_theta, 2), 
+    value=true_beta, 
+    coeff=c("beta1", "beta2"))
+
+df_est_coeff <- data.frame(
+    theta=rep(vec_theta[which.max(arr_lkl)], 2), 
+    value=arr_est_beta[which.max(arr_lkl), ], 
+    coeff=c("beta1", "beta2"))
+
+g2 <- df_est_beta %>% ggplot(aes(x=theta, y=value)) +
+  geom_vline(
+    aes(xintercept=true_theta), 
+    col='indianred1', lwd=2
+  ) +
+  geom_hline(
+    data=df_true_coeff,
+    aes(yintercept=value), 
+    col='indianred1', lwd=2) + facet_wrap(
+    .~coeff, nrow=1, scales = 'free_y',
+    labeller = label_bquote(cols=.(pars_labs))) +
+  geom_point() +
+  geom_point(
+    data=df_est_coeff, pch=23, size=4, 
+    fill=alpha('lightgoldenrod1', 2),  
+    col='black', stroke=1.5) +
+  theme_bw() + 
+  xlab(bquote(theta)) + ylab(bquote(beta~ "value")) +
+  theme(
+    strip.background = element_rect(
+      color="black", fill="whitesmoke", size=.5,
+      linetype="solid"), 
+    legend.position = "top", 
+    legend.key = element_rect(fill = NA, colour = NA),
+    legend.key.width = unit(.75, "cm"),
+    legend.background = element_blank(), 
+    legend.title = element_blank(),
+    text = element_text(size=14)
+    )
+g2
+  
+```
+
+
+```{r}
+
+ix_min <- which.max(arr_lkl)
+arr_est_beta_min <- arr_est_beta[ix_min,]
+X_theta_beta_star <- rnorm(
+  n_s, vec_theta[ix_min], sd=sgma) 
+
+wt <- exp(poly_raw(X_theta_beta_star, 
+           init_pow = init_pow,
+           pow=pow_tilt) %*% arr_est_beta_min)
+
+X_theta_beta_star <- sample(
+  X_theta_beta_star, n_s, replace = T, 
+  prob = wt/sum(wt))
+
+df_hist_tilt <- data.frame(
+ x=c(Y_obs, X_theta_beta_star),  
+ type=rep(c("observed", "tilted"),
+          c(n_s, n_s))
+)
+
+c_theta_beta <- mean(exp(poly_raw(
+  rnorm(1e6, vec_theta[ix_min],
+        sd=sgma), 
+  init_pow=init_pow, pow=pow_tilt) %*% arr_est_beta_min))
+
+xmin <- -5
+xmax <- 10
+
+data_lines <- data.frame(
+  x=seq(xmin, xmax, length.out=100)
+) %>% mutate(
+  tilted=dnorm(x, vec_theta[ix_min], 
+               sd=sgma)*exp(
+                 poly_raw(x,init_pow=init_pow, pow=pow_tilt
+                          ) %*% arr_est_beta_min)/c_theta_beta) %>% 
+  pivot_longer(!x, values_to = "value", names_to = "type")
+  
+  
+g3 <- ggplot(data=df_hist_tilt, 
+             aes(x=x)) +
+  geom_histogram(
+    data=df_hist_tilt %>% 
+      filter(type=="observed"),
+    aes(y = ..density..,
+        fill=factor(type, levels = c(
+          "observed", "tilted")), 
+        col=factor(type, levels = c(
+          "observed", "tilted"))),
+    position="identity", show.legend = FALSE) +
+  geom_line(data=data_lines, 
+            aes(x, y=value, col=type),
+            lwd=1.5, show_guide = FALSE)+
+  geom_vline(data=df_hist_tilt %>%
+               group_by(type) %>%
+               summarize(x.mean=-10) %>%
+               ungroup(),
+             aes(xintercept=x.mean,
+                 col=factor(type, levels = c(
+                   "observed", #"model",
+                   "tilted")),
+                 linewidth=factor(type, levels = c(
+                   "observed", #"model",
+                   "tilted"))),
+             lty=1, alpha=1,
+             key_glyph = "path") +
+  theme_bw() +
+  scale_fill_manual(
+    values = c(alpha("darkorange1", .25),
+               alpha("royalblue4", .25)), 
+    labels=c(bquote(p(y)), 
+             bquote(p[theta](y)~e^(hat(beta)^T~b(y)))), 
+    name="legend")+
+  scale_linewidth_manual(
+    values = c(3, 1.5), 
+    labels=c(bquote(p(y)), 
+             bquote(p[theta](y)~e^(hat(beta)^T~b(y)))), 
+    name="legend")+
+  scale_color_manual(
+    values = c(alpha("darkorange1", .9),
+               alpha("royalblue4", .9)), 
+    labels=c(bquote(p(y)),
+             bquote(p[theta](y)~e^(hat(beta)^T~b(y)))),
+    name="legend") + 
+  theme(
+    strip.background = element_blank(),
+    strip.text = element_blank(),
+    legend.title = element_blank(), 
+    legend.position = c(0.225, 0.85), 
+    legend.background = element_blank(), 
+    legend.box.background = element_blank(),
+    legend.key = element_rect(fill = NA, colour = NA),
+    text = element_text(size=14)
+    ) + 
+  xlim(xmin, xmax)  + xlab("y")
+g3
+
+```
+
+### Relative fit confidence sets
+
+```{r}
+
+arr_CI_RUI_loglik <- array(dim=c(n_rep, 2))
+
+delta_weight <- .01
+
+for(r in 1:n_rep){
+  
+  ix_0 <- sample(1:n_s, n_s%/%2, replace=F)
+  ix_1 <- (1:n_s)[!(1:n_s %in% ix_0)]
+  
+  ix_max_1 <- which.min(apply(
+    -mat_loglik[r,ix_1,], 2, sum))
+  
+  mat_0 <- -mat_loglik[r,ix_0,]
+  
+  T_i <- (
+    sweep(mat_0, 1, mat_0[,ix_max_1], "-") + delta_weight*array(
+      rnorm(prod(dim(mat_0))),
+      dim=dim(mat_0))
+  )
+  
+  T_bar <- apply(T_i, 2, mean)
+  
+  hat_s2_p_delta <- apply(
+    sweep(T_i, 2, T_bar, '-')^2,
+    2, mean)
+
+  bool_cs <- T_bar < qnorm(1-alpha_lev)*sqrt(
+    hat_s2_p_delta/(n_s%/%2))
+  
+  
+  arr_CI_RUI_loglik[r,] <- c(
+    min(vec_theta[bool_cs]),
+    max(vec_theta[bool_cs]))
+  
+}
+
+arr_CI_length_RUI_loglik <- (
+  arr_CI_RUI_loglik[,2]-arr_CI_RUI_loglik[,1])
+
+arr_CI_coverage_RUI_loglik <- (
+  true_theta >= arr_CI_RUI_loglik[,1] 
+  & true_theta <= arr_CI_RUI_loglik[,2]
+)
+
+```
+
+## Discrepancy-based approach
+
+```{r}
+
+set.seed(1234)
+
+n_t <- length(vec_theta_L2)
+
+m_s <- 50000
+
+sd_g <- sgma*sqrt(2)*2 
+#' The standard deviation of the reference distribution g 
+#' needs to be larger (but not too much) than the sd of the model distributions
+
+mu_g <- 1
+
+n_g <- n_s
+ntrain <- 100000
+
+Z_train <- rnorm(ntrain)
+
+Y_theta_train <- sapply(
+  1:n_t, function(i){
+    Z_train*sgma + vec_theta_L2[i]
+  })
+
+min_center <- -5 
+max_center <- 15
+
+Z_eval <- rnorm(ntrain)
+
+Y_theta <- sapply(
+  1:n_t, function(i){
+    Z_eval*sgma + vec_theta_L2[i]
+  })
+
+fct_sigma_train <- sd_g/sgma
+
+Z_theta_train <- rnorm(ntrain)
+Z_g_theta_train <- rnorm(ntrain)
+                         
+Y_theta_sim <- sapply(1:n_t_L2, function(i){
+  Z_theta_train*sgma + vec_theta_L2[i]
+})
+
+X_g_train <- sapply(1:n_t_L2, function(i){
+  Z_g_theta_train*sd_g + mu_g
+}) 
+
+Z_g_theta <- rnorm(m_s)
+
+X_g_theta <- sapply(1:n_t_L2, function(i){
+  Z_g_theta*sd_g + mu_g
+})
+
+```
+
+### efficient L2 minimization
+#### CV for selecting density ratio hyperparameters
+
+```{r}
+# Adapted from github.com/hoxo-m/densratio
+
+## parameters
+sigma_vals <-  c(
+  .5, 1, 2.5, 5, 7.5, 10)
+
+lambda_vals <- unique(c(
+  10^seq(-2, 1), 
+  5*10^seq(-2, 1)))
+
+b_vals <- c(25, 51, 75, 101) 
+
+# sample sizes
+n_m <- n_s*2
+
+nd <- n_m %/% 4
+nn <- n_m %/% 4
+
+i_train <- 10
+x_n <- sample(Y_obs, nn, replace = T)
+
+x_d <- rnorm(nd, mean = mu_g, sd = sd_g)
+
+# Initialize for cv procedure
+arr_val_LOOCV <- array(
+  dim=c(length(sigma_vals), 
+        length(lambda_vals), 
+        length(b_vals)))
+
+for(ib in 1:length(b_vals)){
+  
+  b <- b_vals[ib]
+  print(b)
+  
+  vec_centers <- seq(
+    min_center, max_center, length.out=b)
+  
+  for(j in 1:length(lambda_vals)){
+    for(k in 1:length(sigma_vals)){
+      
+      list_res_LOOC <- functions_LS_ratio_estimation(
+        x_n, x_d, sigma_vals[k], b=b, 
+        sample_cntr = F, 
+        min_center=min_center,
+        max_center=max_center,
+        vec_centers = vec_centers
+        )
+        
+      lambda <- lambda_vals[j]
+      h <- list_res_LOOC$h
+      H <- list_res_LOOC$H
+      Xd <- t(list_res_LOOC$Xd)
+      Xn <- t(list_res_LOOC$Xn)
+      
+      hat_B <- H + lambda*(nd-1)/nd * diag(1, b)
+      hat_Bm1 <- solve(hat_B)
+      hat_B0 <- (
+        hat_Bm1 %*% h %*% t(rep(1, nn))
+        + hat_Bm1 %*% Xd %*% diag(
+          c((t(h) %*% hat_Bm1 %*% Xd)/(
+            nd*t(rep(1,nn))-t(rep(1,b))%*%(
+              Xd*(hat_Bm1 %*% Xd))))))
+      
+      hat_B1 <- (
+        hat_Bm1 %*% Xn
+        + hat_Bm1 %*% Xd %*% diag(
+          c((t(rep(1, b)) %*% (
+            Xn * (hat_Bm1 %*% Xd)))/(
+            nd*t(rep(1,nn))-t(rep(1,b))%*%(
+              Xd*(hat_Bm1 %*% Xd))))))
+      
+      hat_B2 <- (nd-1)/(nd*(nn-1))*(nn*hat_B0 - hat_B1)
+      hat_B2[hat_B2 < 0] <- 0
+      
+      wd <- t(t(rep(1,b))%*%(Xd*hat_B2))
+      wn <- t(t(rep(1,b))%*%(Xn*hat_B2))
+      
+      arr_val_LOOCV[k,j, ib] <- t(wd)%*%wd/(2*nd) - t(rep(1,nn))%*%wn/nn
+      
+    }
+  }
+}
+
+idx_min_LOOCV <- which(
+  arr_val_LOOCV == min(arr_val_LOOCV), arr.ind=TRUE) 
+hat_sigma_model <- sigma_vals[idx_min_LOOCV[1]]
+hat_lambda_model <- lambda_vals[idx_min_LOOCV[2]]
+hat_b_model <- b <- b_vals[idx_min_LOOCV[3]]
+vec_centers <- seq(
+    min_center, max_center, length.out=hat_b_model)
+
+#' Visualize estimated ratios for different 
+#' values of the model parameter (uncomment below)
+# 
+# for(ti in 1:n_t){
+# 
+#   x_n <- Y_theta_sim[,ti]
+# 
+#   x_d <- rnorm(
+#     nd, mean = vec_theta[ti],
+#     sd = sd_g)
+# 
+#   list_vals <- functions_LS_ratio_estimation(
+#     x_n, x_d, sigma=hat_sigma_model,
+#     b=hat_b_model,
+#     sample_cntr = F,
+#     min_center=min_center,
+#     max_center=max_center,
+#     vec_centers = vec_centers)
+# 
+#   hat_beta_mat <- c(
+#     solve(list_vals$H + hat_lambda_model*diag(rep(1, b))) %*% list_vals$h)
+# 
+#   hat_beta_mat[hat_beta_mat < 0] <- 0
+# 
+#   xaxis <- seq(-5, 15, .1)
+# 
+#   hat_r <- K_gaussian(
+#     xaxis, list_vals$ci, hat_sigma_model
+#     ) %*% hat_beta_mat
+# 
+#   plot(xaxis, hat_r, lwd=2,
+#        type='l', xlab='x', ylab='r(x)')
+#   hist(Y_theta_sim[,ti], add=T, probability = T)
+#   lines(
+#     xaxis, dnorm(xaxis, vec_theta[ti],
+#                  sd=sgma)/dnorm(
+#     xaxis, mean = vec_theta[ti], sd = sd_g),
+#         col='red', lwd = 2)
+#   legend('bottomright',
+#          legend = c(bquote(hat(r)(x)),
+#                     bquote(r(x))),
+#          col=c('black', 'red'), lwd= 2)
+# }
+
+ 
+hat_sigma_obs <- hat_sigma_model
+hat_lambda_obs <- hat_lambda_model
+hat_b_obs <- hat_b_model 
+
+## Plot estimated density ratio p/g
+# x_n <- sample(Y_obs,
+#               nn, replace = T)
+# 
+# x_d <- rnorm(
+#   nd, mean = vec_theta_L2[1],
+#   sd = sd_g)
+# 
+# list_vals <- functions_LS_ratio_estimation(
+#   x_n, x_d, sigma=hat_sigma_obs,
+#   b=hat_b_obs, sample_cntr = F,
+#   min_center=min_center,
+#   max_center=max_center,
+#   vec_centers = vec_centers)
+# 
+# hat_beta_mat <- c(
+#   solve(list_vals$H + hat_lambda_obs*diag(
+#     rep(1, b))) %*% list_vals$h)
+# # 
+# hat_beta_mat[hat_beta_mat < 0] <- 0
+# 
+# xaxis <- seq(-5, 15, .1)
+# 
+# hat_r <- K_gaussian(
+#   xaxis, list_vals$ci, hat_sigma_obs
+#   ) %*% hat_beta_mat
+# 
+# plot(xaxis, hat_r, lwd=2,
+#      type='l', xlab='x', ylab='r(x)')
+# hist(x_n, add=T, probability = T)
+
+```
+
+```{r}
+
+set.seed(1234)
+
+# Estimate the density ratio terms
+arr_terms <- array(dim=c(n_t_L2, hat_b_model))
+arr_centers <- array(dim=c(n_t_L2, hat_b_model))   
+
+for(i in 1:n_t_L2){
+  
+  list_vals_1 <- functions_LS_ratio_estimation(
+    Y_theta_train[,i], X_g_train[,i],
+    sigma=hat_sigma_model, 
+    b=hat_b_model, 
+    sample_cntr = F,
+    min_center = min_center, 
+    max_center = max_center, 
+    vec_centers = vec_centers)
+  
+  hat_beta_mat_1 <- c(
+    solve(list_vals_1$H + hat_lambda_model*diag(
+      rep(1, hat_b_model))) %*% list_vals_1$h)
+  
+  hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+  
+  arr_terms[i,] <- hat_beta_mat_1
+  arr_centers[i,] <- list_vals_1$ci
+  
+}
+
+```
+
+#### Minimize efficient L2
+
+```{r, warning=FALSE}
+
+set.seed(123)
+
+# m_s <- 30000 
+# NOTE: keep m_s large to estimate the constant well (Z_c_theta) (Otherwise optimization does not converge!) 
+# This is a trade-off with computational time. 
+arr_terms_obs <- array(dim=c(
+  n_t_L2, hat_b_obs))
+arr_centers_obs <- array(dim=c(
+  n_t_L2, hat_b_obs))
+
+for(i in 1:n_t_L2){
+  
+  list_vals_2 <- functions_LS_ratio_estimation(
+    Y_obs, X_g_train[,i], 
+    sigma=hat_sigma_obs, b=hat_b_obs, 
+    sample_cntr = F, 
+    min_center = min_center, 
+    max_center = max_center, 
+    vec_centers = vec_centers)
+  
+  hat_beta_mat_2 <- c(
+    solve(
+      list_vals_2$H + hat_lambda_obs*diag(
+        rep(1, hat_b_obs))) %*% list_vals_2$h)
+  
+  hat_beta_mat_2[hat_beta_mat_2 < 0] <- 0
+  
+  arr_terms_obs[i,] <- hat_beta_mat_2
+  arr_centers_obs[i,] <- list_vals_2$ci
+  
+}
+
+```
+
+#### One-step procedure for estimating the tilting parameters (Karunamuni and Wu (2011))
+
+```{r, warning=FALSE}
+
+#' Estimate starting values of tilting parameters using NR method 
+#' to maximize the likelihood function
+arr_est_beta_init <- array(
+  dim=c(n_t, (pow_tilt-init_pow+1)))
+M_lim <- 10^3
+b_Y <- poly_raw(
+  Y_obs, init_pow=init_pow, pow=pow_tilt)
+
+b_Y[abs(b_Y[,1]) > M_lim, 1] <- 0 
+
+bar_b_Y <- apply(b_Y, 2, sum) 
+
+for(i in 1:n_t){
+  
+  # print(i)
+  b_X <- poly_raw(
+    X_c_theta[,i], 
+    init_pow=init_pow, pow=pow_tilt)
+  b_X[abs(b_X[,1]) > M_lim, 1] <- 0 
+
+  bar_b_X <- apply(b_X, 2, mean)
+
+  opt_results <- nlm(
+      function(bt){-(
+        bt %*% bar_b_Y 
+        - n_s*log(mean(exp((b_X) %*% bt))))},
+      p=rep(0, (pow_tilt-init_pow+1)),
+      print.level = 0,
+      hessian = F,
+      steptol = 1e-6)
+  
+  arr_est_beta_init[i,] <- opt_results$estimate
+  
+}
+
+```
+
+
+```{r, warning=FALSE}
+
+#' Estimate tilting parameters using 1 step of the NR method 
+#' to minimize the efficient L2 loss
+arr_est_beta <- array(
+  dim=c(n_t_L2, (pow_tilt-init_pow+1)))
+arr_constant <- array(dim=n_t_L2)
+arr_L2 <- array(dim=c(n_t_L2))
+arr_code <- array(dim=n_t_L2)
+ 
+for(i in 1:n_t_L2){
+  
+  print(i)
+  
+  X_g <- X_g_theta[,i]
+  theta_v <- vec_theta_L2[i]
+  
+  X_t <- X_c_theta[,i]
+  
+  opt_results <- tryCatch(
+    {nlm(
+    MDPD_loss_efficient, 
+    p = arr_est_beta_init[i,],
+    iterlim = 1,
+    print.level = 0,
+    hessian = F,
+    list_x= list(X_g, Y_obs, X_t), 
+    center_ker = arr_centers[i,],
+    val_sigma_ker = hat_sigma_model, 
+    value_terms = arr_terms[i,],
+    center_ker_obs = arr_centers_obs[i,],
+    val_sigma_ker_obs = hat_sigma_obs, 
+    value_terms_obs = arr_terms_obs[i,],  
+    theta = theta_v, 
+    sigma_val=sgma, 
+    fctr_mltp=fct_sigma_train, 
+    theta_g=mu_g, 
+    sigma_g=sd_g,
+    init_pow = init_pow, pow = pow_tilt,
+    gamma_val = 1,
+    trim_val = 0.01,
+    steptol = 1e-20
+    )}, 
+  error=function(cond){
+    list(
+      estimate = rep(
+        NA, (pow_tilt-init_pow+1)),
+      minimum = NA, code=NA)}
+  )
+  
+  if(!all(is.na(opt_results$estimate))){
+    arr_est_beta[i,] <- opt_results$estimate
+    arr_constant[i] <- mean(exp(poly_raw(
+      X_t, 
+      init_pow = init_pow, pow = pow_tilt
+      ) %*% opt_results$estimate)) 
+     
+    arr_L2[i] <- opt_results$minimum
+    arr_code[i] <-  opt_results$code
+  }
+}
+
+plot(vec_theta_L2, arr_L2)
+abline(v=true_theta, col='red')
+abline(v=vec_theta_L2[which.min(arr_L2)],
+       col='blue')
+
+```
+
+```{r}
+
+# Plot results
+fc_mlt <- 100
+xaxis <- c(-15, 15)
+
+ix_min <- which.min(arr_L2)#apply(arr_L2, 2, mean))
+ix_true <- which.min(abs(true_theta-vec_theta_L2))
+
+a <- rnorm(n_s*fc_mlt, 
+           vec_theta[ix_true], sd=sgma) 
+a_est <- rnorm(n_s*fc_mlt, vec_theta[ix_min], sd=sgma) 
+w <- exp(poly_raw(a, 
+           init_pow = init_pow,
+           pow=pow_tilt
+           ) %*% true_beta)#arr_est_beta[ix_min,])#opt_results$estimate)
+
+wt <- exp(poly_raw(a_est, 
+           init_pow = init_pow,
+           pow=pow_tilt) %*% arr_est_beta[ix_min,])
+
+a_w <- sample(
+  a, n_s*fc_mlt, replace = T, 
+  prob = w/sum(w))
+
+t_w <- sample(
+  a_est, n_s*fc_mlt, replace = T, 
+  prob = wt/sum(wt))
+
+hist(a, probability = T, xlim=c(-15, 15))
+lines(density(a_w), col=alpha('blue'), lwd=3)
+lines(density(t_w), col=alpha('orange'), lwd=3)
+lines(density(Y_obs), col=alpha('violet'), lwd=3)
+lines(density(X_g_theta[,i]), col=alpha('green'), lwd=3)
+points(vec_centers, rep(0, hat_b_model))
+
+```
+
+#### RUI confidence seets for the mean parameter
+
+```{r}
+
+delta_weight <- 0.01
+alpha_lev <- 0.05
+
+ix_min <- which.min(arr_L2)
+arr_est_beta_min <- arr_est_beta[ix_min,]
+n_used <- min(n_s, m_s)
+
+ix_0 <- 1:(n_s%/%2)
+ix_1 <- (n_s%/%2+1):n_s
+
+Y_0 <- Y_obs[ix_0]
+Y_1 <- Y_obs[ix_1]
+
+n_c <- nrow(X_c_theta)
+
+arr_L2_loss_matrix_Y0 <- sapply(1:n_t_L2, function(i){
+  
+  MDPD_loss_efficient_matrix(
+    b_p=arr_est_beta_min, 
+    list_x= list(X_g_theta[1:(m_s%/%2),i], Y_0, 
+                 X_c_theta[1:(m_c_s%/%2),i]), 
+    center_ker = arr_centers[i,],
+    val_sigma_ker = hat_sigma_model, 
+    value_terms = arr_terms[i,],
+    center_ker_obs = arr_centers_obs[i,],
+    val_sigma_ker_obs = hat_sigma_obs, 
+    value_terms_obs = arr_terms_obs[i,],  
+    theta = vec_theta_L2[i], 
+    sigma_val=sgma, 
+    fctr_mltp=fct_sigma_train, 
+    theta_g=vec_theta_L2[i], 
+    sigma_g=sd_g, init_pow = init_pow, pow = pow_tilt,
+    gamma_val=1)
+  
+})
+
+arr_L2_loss_Y1 <- sapply(1:n_t_L2, function(i){
+  
+  MDPD_loss_efficient(
+    b_p=arr_est_beta_min, 
+    list_x= list(
+      X_g_theta[(m_s%/%2+1):m_s,i], Y_1, 
+      X_c_theta[(m_c_s%/%2+1):m_c_s,i]), 
+    center_ker = arr_centers[i,],
+    val_sigma_ker = hat_sigma_model, 
+    value_terms = arr_terms[i,],
+    center_ker_obs = arr_centers_obs[i,],
+    val_sigma_ker_obs = hat_sigma_obs, 
+    value_terms_obs = arr_terms_obs[i,],  
+    theta = vec_theta_L2[i], 
+    sigma_val=sgma, 
+    fctr_mltp=fct_sigma_train, 
+    theta_g=vec_theta_L2[i], 
+    sigma_g=sd_g, 
+    gamma_val=1,
+    init_pow = init_pow, pow = pow_tilt)
+  
+})
+
+ix_1 <- which.min(arr_L2_loss_Y1)
+
+T_i <- (sweep(arr_L2_loss_matrix_Y0, 1, 
+             arr_L2_loss_matrix_Y0[,ix_1], "-") 
+        + delta_weight*array(
+          rnorm(prod(dim(arr_L2_loss_matrix_Y0))),
+          dim=dim(arr_L2_loss_matrix_Y0)))
+
+T_bar <- apply(T_i, 2, mean)
+  
+hat_s2_p_delta <- apply(
+  sweep(T_i, 2, T_bar, '-')^2,
+  2, mean)
+
+bool_cs <- T_bar < qnorm(1-alpha_lev)*sqrt(hat_s2_p_delta/(nrow(T_i)))
+
+CI_RUI <- c(min(vec_theta_L2[bool_cs]), 
+            max(vec_theta_L2[bool_cs]))
+
+arr_est_L2 <- sapply(1:n_t_L2, function(i){
+  
+  MDPD_loss_efficient(
+    b_p=arr_est_beta_min, 
+    list_x= list(X_g_theta[,i], Y_obs, 
+                 X_c_theta[,i]), 
+    center_ker = arr_centers[i,],
+    val_sigma_ker = hat_sigma_model, 
+    value_terms = arr_terms[i,],
+    center_ker_obs = arr_centers_obs[i,],
+    val_sigma_ker_obs = hat_sigma_obs, 
+    value_terms_obs = arr_terms_obs[i,],  
+    theta = vec_theta_L2[i], 
+    sigma_val=sgma, 
+    fctr_mltp=fct_sigma_train, 
+    theta_g=vec_theta_L2[i], 
+    sigma_g=sd_g, 
+    init_pow = init_pow, pow = pow_tilt,
+    gamma_val=1)
+  
+})
+
+```
+
+
+```{r}
+
+# Plot results
+g1_L2 <- ggplot(data=data.frame(theta=vec_theta_L2, 
+                  L2=arr_est_L2)) + 
+  geom_vline(
+    xintercept = true_theta, col='indianred1', lwd=2)+
+  geom_segment(data=data.frame(
+    l_end=CI_RUI[1]-0.05,
+    u_end=CI_RUI[2]+0.05,
+    L2=min(arr_est_L2)),
+    aes(x=l_end, xend=u_end, 
+        y=L2-.001, yend=L2-.001), 
+    col="royalblue3", lwd=4)+
+  # geom_point(aes(x=theta, y=L2), pch=19, size=2) +
+  geom_line(aes(x=theta, y=L2), lwd=1.5) +
+  geom_point(aes(x=theta[which.min(L2)], y=min(L2)), 
+             pch=23,
+             size=4, fill='gold1',  
+             col='black', stroke=1.5) +
+  theme_bw() + xlab(bquote(theta)) +
+  ylab(bquote(L[2]~ "("~ p[theta~""~hat(beta)]~","~ p~")"))
+
+g1_L2
+
+
+X_theta_beta_star <- rnorm(n_s,
+                           vec_theta_L2[ix_min], sd=sgma) 
+
+wt <- exp(poly_raw(X_theta_beta_star, 
+           init_pow = init_pow,
+           pow=pow_tilt) %*% arr_est_beta_min)
+
+X_theta_beta_star <- sample(
+  X_theta_beta_star, n_s, replace = T, 
+  prob = wt/sum(wt))
+
+df_hist_tilt <- data.frame(
+ x=c(Y_obs, X_theta[,ix_min], Y_obs, X_theta_beta_star),  
+ type=rep(c("observed", "model", "observed",
+            "tilted"),
+          c(n_s, n_s, n_s, n_s)), 
+ tilt=rep(c("1.before", "2.after"), c(n_s+n_s, 2*n_s))
+)
+
+c_theta_beta <- mean(exp(poly_raw(
+  rnorm(1e6, vec_theta_L2[which.min(arr_L2)],
+        sd=sgma), 
+  init_pow=init_pow, pow=pow_tilt) %*% arr_est_beta_min))
+ 
+
+data_lines <- data.frame(
+  x=seq(-5, 10, length.out=100)
+) %>% mutate(
+  model=dnorm(x, vec_theta_L2[which.min(arr_L2)], 
+              sd=sgma), 
+  tilted=dnorm(x, vec_theta_L2[which.min(arr_L2)], 
+               sd=sgma)*exp(
+                 poly_raw(x,init_pow=init_pow, pow=pow_tilt
+                          ) %*% arr_est_beta_min)/c_theta_beta
+) %>% pivot_longer(!x, values_to = "value", names_to = "type")
+  
+  
+g3 <- ggplot(data=df_hist_tilt, 
+             aes(x=x)) +
+  geom_histogram(
+    data=df_hist_tilt %>% 
+      filter(type=="observed"),
+    aes(y = ..density..,
+        fill=factor(type, levels = c(
+          "observed", "model", "tilted")), 
+        col=factor(type, levels = c(
+          "observed", "model", "tilted"))),
+    position="identity", show.legend = FALSE) +
+  geom_line(data=data_lines, 
+            aes(x, y=value, col=type),lwd=1.5, show_guide = FALSE)+
+  geom_vline(data=df_hist_tilt %>% 
+               group_by(type) %>%
+               summarize(x.mean=mean(x)) %>% 
+               ungroup(), 
+             aes(xintercept=x.mean, 
+                 col=factor(type, levels = c(
+                   "observed", "model", "tilted")),
+                 linewidth=factor(type, levels = c(
+                   "observed", "model", "tilted"))),
+             lty=1, alpha=1,
+             key_glyph = "path") +
+  theme_bw() +
+  theme(
+    strip.background = element_blank(),
+    strip.text = element_blank(),
+    legend.title = element_blank(), 
+    legend.position = "top") +
+  scale_fill_manual(
+    values = c(alpha("darkorange1", .25),
+               alpha("skyblue1", .25),
+               alpha("royalblue4", .25)), 
+    labels=c(bquote(p(x)), bquote(p[theta](x)),
+             bquote(p[theta](x)~e^(hat(beta)^T~b(x)))), 
+    name="legend")+
+  scale_linewidth_manual(
+    values = c(3,1.5,1.5), 
+    labels=c(bquote(p(x)), bquote(p[theta](x)),
+             bquote(p[theta](x)~e^(hat(beta)^T~b(x)))), 
+    name="legend")+
+  scale_color_manual(
+    values = c(alpha("darkorange1", .75),
+               alpha("skyblue1", 1),
+               alpha("royalblue4", 1)), 
+    labels=c(bquote(p(x)), bquote(p[theta](x)),
+             bquote(p[theta](x)~e^(hat(beta)^T~b(x)))), 
+    name="legend") 
+g3
+
+g_grid <- g1_L2 + g3 + plot_layout(
+  widths = c(1.5, 1.5))
+
+g_grid
+
+```
+
+### Hellinger
+
+#### CV for selecting density ratio hyperparameters
+
+```{r}
+# Adapted from github.com/hoxo-m/densratio
+# hyperparameters
+sigma_vals <-  c(
+  .5, 1, 2.5, 5, 7.5, 10)
+
+lambda_vals <- unique(c(
+  10^seq(-2, 1), 
+  5*10^seq(-2, 1))
+  )
+
+b_vals <- c(25, 51, 101) 
+
+# sample sizes
+n_m <- n_s*2
+
+nd <- n_m %/% 4
+nn <- n_m %/% 4
+i_train <- 10
+
+x_n <- sample(Y_obs, 
+              nn, replace = T)
+
+x_d <- rnorm(
+  nd, mean = mu_g,
+  sd = sd_g)
+
+arr_val_LOOCV <- array(
+  dim=c(length(sigma_vals), 
+        length(lambda_vals), 
+        length(b_vals)))
+
+for(ib in 1:length(b_vals)){
+  b <- b_vals[ib]
+  print(b)
+  
+  vec_centers <- seq(min_center, max_center, length.out=b)#sample(Y_obs, b, T)
+  
+  for(j in 1:length(lambda_vals)){
+    for(k in 1:length(sigma_vals)){
+      
+      list_res_LOOC <- functions_LS_ratio_estimation(
+        x_n, x_d, sigma_vals[k], b=b, 
+        sample_cntr = F, 
+        min_center=min_center,
+        max_center=max_center, 
+        vec_centers = vec_centers
+        )
+        
+      lambda <- lambda_vals[j]
+      h <- list_res_LOOC$h
+      H <- list_res_LOOC$H
+      Xd <- t(list_res_LOOC$Xd)
+      Xn <- t(list_res_LOOC$Xn)
+      
+      hat_B <- H + lambda*(nd-1)/nd * diag(1, b)
+      hat_Bm1 <- solve(hat_B)
+      hat_B0 <- (
+        hat_Bm1 %*% h %*% t(rep(1, nn))
+        + hat_Bm1 %*% Xd %*% diag(
+          c((t(h) %*% hat_Bm1 %*% Xd)/(
+            nd*t(rep(1,nn))-t(rep(1,b))%*%(Xd*(hat_Bm1 %*% Xd))))))
+      
+      hat_B1 <- (
+        hat_Bm1 %*% Xn
+        + hat_Bm1 %*% Xd %*% diag(
+          c((t(rep(1, b)) %*% (Xn * (hat_Bm1 %*% Xd)))/(
+            nd*t(rep(1,nn))-t(rep(1,b))%*%(Xd*(hat_Bm1 %*% Xd))))))
+      
+      hat_B2 <- (nd-1)/(nd*(nn-1))*(nn*hat_B0 - hat_B1)
+      hat_B2[hat_B2 < 0] <- 0
+      
+      wd <- t(t(rep(1,b))%*%(Xd*hat_B2))
+      wn <- t(t(rep(1,b))%*%(Xn*hat_B2))
+      
+      arr_val_LOOCV[k,j, ib] <- t(wd)%*%wd/(2*nd) - t(rep(1,nn))%*%wn/nn
+      
+    }
+  }
+}
+
+idx_min_LOOCV <- which(arr_val_LOOCV == min(arr_val_LOOCV), arr.ind=TRUE) 
+hat_sigma_model <- sigma_vals[idx_min_LOOCV[1]]
+hat_lambda_model <- lambda_vals[idx_min_LOOCV[2]]
+hat_b_model <- b <- b_vals[idx_min_LOOCV[3]]
+
+vec_centers <- seq(min_center, max_center, length.out=b)
+
+#' Visualize estimated ratios for different 
+#' values of the model parameter (uncomment below)
+#' 
+# 
+# for(ti in 1:n_t){
+#   
+#   x_n <- Y_theta_sim[,ti]
+#   
+#   x_d <- rnorm(
+#     nd, mean = vec_theta_L2[ti],
+#     sd = sd_g)
+# 
+#   list_vals <- functions_LS_ratio_estimation(
+#   x_n, x_d, sigma=hat_sigma_model,
+#   b=hat_b_model, 
+#   sample_cntr = F, 
+#         min_center=min_center,
+#         max_center=max_center, vec_centers=vec_centers)
+#   
+#   hat_beta_mat <- c(
+#     solve(list_vals$H + hat_lambda_model*diag(rep(1, b))) %*% list_vals$h)
+#   
+#   hat_beta_mat[hat_beta_mat < 0] <- 0 
+#   
+#   xaxis <- seq(-5, 15, .1)
+#   
+#   hat_r <- K_gaussian(
+#     xaxis, list_vals$ci, hat_sigma_model
+#     ) %*% hat_beta_mat
+#   
+#   plot(xaxis, hat_r, lwd=2, 
+#        type='l', xlab='x', ylab='r(x)')
+#   hist(Y_theta_sim[,ti], add=T, probability = T)
+#   lines(
+#     xaxis, dnorm(xaxis, vec_theta[ti],
+#                  sd=sgma)/dnorm(
+#     xaxis, mean = vec_theta_L2[ti], sd = sd_g),
+#         col='red', lwd = 2)
+#   legend('bottomright', 
+#          legend = c(bquote(hat(r)(x)),
+#                     bquote(r(x))),
+#          col=c('black', 'red'), lwd= 2)
+# }
+
+```
+
+
+```{r}
+
+x_n <- sample(mat_Y_obs[1,],
+              nn, replace = T)
+
+x_d <- rnorm(
+  nd, mean = mu_g,
+  sd = sd_g)
+
+hat_sigma_obs <- hat_sigma_model
+hat_lambda_obs <- hat_lambda_model
+hat_b_obs <- b <- hat_b_model
+  
+list_vals <- functions_LS_ratio_estimation(
+  x_n, x_d, sigma=hat_sigma_obs,
+  b=hat_b_obs, sample_cntr = F, 
+  vec_centers=vec_centers,
+  min_center=min_center,
+  max_center=max_center)
+
+hat_beta_mat <- c(
+  solve(list_vals$H + hat_lambda_obs*diag(
+    rep(1, b))) %*% list_vals$h)
+
+hat_beta_mat[hat_beta_mat < 0] <- 0 
+
+xaxis <- seq(-5, 15, .1)
+
+hat_r <- K_gaussian(
+  xaxis, list_vals$ci, hat_sigma_obs
+  ) %*% hat_beta_mat
+
+plot(xaxis, hat_r, lwd=2, 
+     type='l', xlab='x', ylab='r(x)')
+hist(x_n, add=T, probability = T)
+
+
+```
+
+#### NR method 1-step
+
+```{r, warning=FALSE}
+
+# Educated guesses: betas from log-reg 
+M_lim <- 10^3
+
+set.seed(123456)
+
+arr_init_log_reg_beta <- array(
+  dim=c(n_t_H, (pow_tilt-init_pow+1)))
+
+b_Y <- poly_raw(
+    Y_obs, init_pow=init_pow, pow=pow_tilt)
+  
+bar_b_Y <- apply(b_Y, 2, sum)
+
+for(i in 1:n_t_H){
+  
+  print(i)
+  
+  b_X <- poly_raw(
+    X_c_theta[,i], init_pow=init_pow, pow=pow_tilt)
+  
+  b_X[abs(b_X[,1]) > M_lim, 1] <- 0 
+  
+  opt_results <- nlm(
+      function(bt){-(
+        bt %*% bar_b_Y 
+        - n_s*log(mean(exp(b_X %*% bt))))},
+      p=rep(0, (pow_tilt-init_pow+1)),
+      print.level = 0,
+      hessian = F,
+      steptol = 1e-6)
+  
+  arr_init_log_reg_beta[i,] <- opt_results$estimate
+  
+}
+
+plot(vec_theta_H, arr_init_log_reg_beta[,1], 
+     pch=19, xlab=bquote(theta),
+     ylab=bquote(beta[1]),
+     ylim=c(min(arr_init_log_reg_beta[,1]),
+            max(arr_init_log_reg_beta[,1]))
+     )
+abline(h=true_beta[1], v=true_theta, 
+       col='red', lwd=2)
+abline(h=0,  col='gray')
+
+plot(vec_theta_H, arr_init_log_reg_beta[,2],
+     pch=19,
+     xlab=bquote(theta),
+     ylab=bquote(beta[2]),
+     ylim=c(min(arr_init_log_reg_beta[,2]), max(arr_init_log_reg_beta[,2])))
+abline(h=true_beta[2], v=true_theta, col='red', lwd=2)
+abline(h=0,  col='gray')
+
+```
+
+```{r}
+# Estimate density ratios terms
+set.seed(123456)
+
+arr_terms_r_theta <- array(
+  dim=c(n_t_H, hat_b_obs))
+arr_centers_r_theta <- array(dim=c(
+  n_t_H, hat_b_obs))
+
+for(i in 1:n_t_H){
+  # Estimate ratio model/g
+  list_vals_1 <- functions_LS_ratio_estimation(
+    Y_obs, X_g_train[,i],
+    sigma=hat_sigma_obs, 
+    b=hat_b_obs, 
+    sample_cntr = F,
+    min_center = min_center, 
+    max_center = max_center, 
+    vec_centers = vec_centers)
+
+  hat_beta_mat_1 <- c(
+    solve(list_vals_1$H + hat_lambda_obs*diag(
+      rep(1, hat_b_obs))
+      ) %*% list_vals_1$h)
+
+  hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+
+  arr_terms_r_theta[i,] <- hat_beta_mat_1
+  arr_centers_r_theta[i,] <- list_vals_1$ci
+
+}
+
+arr_terms_s_theta <- array(
+  dim=c(n_t_H, hat_b_model))
+arr_centers_s_theta <- array(
+  dim=c(n_t_H, hat_b_model))
+
+for(i in 1:n_t_H){
+  # Estimate ratio model/g
+  list_vals_1 <- functions_LS_ratio_estimation(
+    Y_theta_sim[,i], X_g_train[,i],
+    sigma=hat_sigma_model, b=hat_b_model, 
+    sample_cntr = F,
+    min_center = min_center, 
+    max_center = max_center, 
+    vec_centers = vec_centers)
+
+  hat_beta_mat_1 <- c(
+    solve(list_vals_1$H 
+          + hat_lambda_model*diag(rep(1, hat_b_model))
+          ) %*% list_vals_1$h)
+
+  hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+
+  arr_terms_s_theta[i,] <- hat_beta_mat_1
+  arr_centers_s_theta[i,] <- list_vals_1$ci
+
+}
+
+```
+
+
+```{r, warning=FALSE}
+
+#' Estimate tilting parameters using 1 step of the NR method 
+#' to minimize the efficient hellinger loss
+
+trm <- .001
+
+set.seed(123)
+
+arr_est_beta_H <- array(
+  dim=c(n_t_H, (pow_tilt-init_pow+1)))
+
+arr_hellinger <- array(dim=c(n_t_H))
+arr_code <- array(dim=n_t_H)
+
+fixed_coef <- F
+
+for(i in 1:n_t_H){
+  
+  print(i)
+  
+  X_t <- X_c_theta[,i]
+  theta_v <- vec_theta_H[i]
+  
+  b_X <- poly_raw(
+    X_t, init_pow = init_pow,
+    pow=pow_tilt)
+  b_X[abs(b_X[,1]) > M_lim, 1] <- 0 
+  
+  b_Y <- poly_raw(
+    Y_obs, init_pow = init_pow, pow=pow_tilt)
+  
+  opt_results <- tryCatch({nlm(
+        hellinger_distance_loss,
+        p=arr_init_log_reg_beta[i,],
+        stepmax = .025,
+        iterlim = 1,
+        print.level = 0,
+        steptol = 1e-6,
+        list_x= list(Y_obs, X_t),
+        list_bx= list(b_Y, b_X),
+        center_ker_r=arr_centers_r_theta[i,],
+        val_sigma_ker_r=hat_sigma_obs,
+        value_terms_r=arr_terms_r_theta[i,],
+        center_ker_s=arr_centers_s_theta[i,],
+        val_sigma_ker_s=hat_sigma_model,
+        value_terms_s=arr_terms_s_theta[i,],
+        theta = vec_theta_H[i],
+        bool_thr = F, trim_value_up=trm,
+        trim_value_down=.01
+    )},
+  error=function(cond){
+    list(
+      estimate = NA,
+      minimum = NA,
+      code=NA
+         )}
+  )
+  
+  
+  arr_est_beta_H[i,] <- opt_results$estimate
+  
+  arr_hellinger[i] <- opt_results$minimum
+  
+  arr_code[i] <- opt_results$code
+
+}
+
+
+```
+
+```{r}
+
+bw <- npregbw(
+  H ~ theta, data.frame(H=arr_hellinger, theta = vec_theta_H))
+
+mod_kreg <- npreg(
+  H ~ theta, data.frame(H=arr_hellinger, theta = vec_theta_H),
+  bws=2*bw$bw)
+
+
+smoothed_H <-predict(mod_kreg, newdata=data.frame(theta = vec_theta_H))
+plot(vec_theta_H, smoothed_H)
+points(vec_theta_H[which.min(smoothed_H)], min(smoothed_H), col='red', pch=19)
+
+```
+
+
+```{r}
+# Plot results
+fc_mlt <- 100
+xaxis <- c(0, 10)
+
+ix_min <- which.min(smoothed_H)
+ix_true <- which.min(
+  abs(true_theta-vec_theta_H))
+
+a <- rnorm(
+  n_s*fc_mlt, vec_theta_H[ix_true], sd=sgma) 
+a_est <-  rnorm(
+  n_s*fc_mlt, vec_theta_H[ix_min], sd=sgma) 
+w <- exp(poly_raw(a, 
+           init_pow = init_pow,
+           pow=pow_tilt
+           ) %*% true_beta)
+
+wt <- exp(poly_raw(a_est, 
+           init_pow = init_pow,
+           pow=pow_tilt) %*% arr_est_beta_H[ix_min,])
+
+a_w <- sample(
+  a, n_s*fc_mlt, replace = T, 
+  prob = w/sum(w))
+
+t_w <- sample(
+  a_est, n_s*fc_mlt, replace = T, 
+  prob = wt/sum(wt))
+
+hist(a, probability = T, xlim=c(-5, 15))
+lines(density(a_w), col=alpha('blue'), lwd=3)
+lines(density(t_w), col=alpha('orange'), lwd=3)
+lines(density(Y_obs), col=alpha('violet'), lwd=3)
+lines(density(X_g_theta[,i]), col=alpha('green'), lwd=3)
+points(vec_centers, rep(0, hat_b_model))
+
+```
+
+#### RUI confidence seets for the mean parameter
+
+```{r}
+trm <- .01
+delta_weight <- 0.01
+alpha_lev <- 0.05
+
+ix_min <- which.min(smoothed_H)
+arr_est_beta_min <- arr_est_beta_H[ix_min,]
+n_used <- min(n_s, m_s)
+
+ix_0 <- 1:(n_s%/%2)
+ix_1 <- (n_s%/%2+1):n_s
+
+Y_0 <- Y_obs[ix_0]
+Y_1 <- Y_obs[ix_1]
+
+n_c <- nrow(X_c_theta)
+
+arr_hellinger_loss_matrix_Y0 <- sapply(1:n_t_H, function(i){
+  
+  X_t <- X_c_theta[1:m_c_s,i]
+  
+  b_X <- poly_raw(
+    X_t, init_pow = init_pow,
+    pow=pow_tilt)
+  b_X[abs(b_X[,1]) > M_lim, 1] <- 0 
+
+  b_Y <- poly_raw(
+    Y_0, init_pow = init_pow, pow=pow_tilt)
+  
+  hellinger_distance_matrix(
+    b_p=arr_est_beta_min, 
+    list_x= list(Y_0, X_t), 
+    list_bx= list(b_Y,b_X),
+    center_ker_r=arr_centers_r_theta[i,],
+    val_sigma_ker_r=hat_sigma_obs,
+    value_terms_r=arr_terms_r_theta[i,],
+    center_ker_s=arr_centers_s_theta[i,],
+    val_sigma_ker_s=hat_sigma_model,
+    value_terms_s=arr_terms_s_theta[i,],
+    theta = vec_theta_H[i],
+    bool_thr = F, trim_value_up=trm,
+    trim_value_down=.01)
+  
+})
+
+arr_hellinger_loss_Y1 <- sapply(1:n_t_H, function(i){
+  
+  X_t <- X_c_theta[(m_c_s%/%2+1):m_c_s,i]
+  
+  b_X <- poly_raw(
+    X_t, init_pow = init_pow,
+    pow=pow_tilt)
+  b_X[abs(b_X[,1]) > M_lim, 1] <- 0 
+
+  b_Y <- poly_raw(
+    Y_1, init_pow = init_pow, pow=pow_tilt)
+  
+  hellinger_distance_loss(
+    b_p=arr_est_beta_min, 
+    list_x= list(Y_1, X_t), 
+    list_bx= list(b_Y,b_X),
+    center_ker_r=arr_centers_r_theta[i,],
+    val_sigma_ker_r=hat_sigma_obs,
+    value_terms_r=arr_terms_r_theta[i,],
+    center_ker_s=arr_centers_s_theta[i,],
+    val_sigma_ker_s=hat_sigma_model,
+    value_terms_s=arr_terms_s_theta[i,],
+    theta = vec_theta_H[i],
+    bool_thr = F, trim_value_up=trm,
+    trim_value_down=.01)
+  
+})
+
+ix_1 <- which.min(arr_hellinger_loss_Y1)
+
+T_i <- (sweep(arr_hellinger_loss_matrix_Y0, 1, 
+             arr_hellinger_loss_matrix_Y0[,ix_1], "-") 
+        + delta_weight*array(
+          rnorm(prod(dim(arr_hellinger_loss_matrix_Y0))),
+          dim=dim(arr_hellinger_loss_matrix_Y0)))
+
+T_bar <- apply(T_i, 2, mean)
+  
+hat_s2_p_delta <- apply(
+  sweep(T_i, 2, T_bar, '-')^2,
+  2, mean)
+
+bool_cs <- T_bar < qnorm(1-alpha_lev)*sqrt(hat_s2_p_delta/(nrow(T_i)))
+
+CI_RUI_H <- c(min(vec_theta_H[bool_cs]), 
+              max(vec_theta_H[bool_cs]))
+
+arr_est_H <- sapply(1:n_t_H, function(i){
+  
+  X_t <- X_c_theta[,i]
+  
+  b_X <- poly_raw(
+    X_t, init_pow = init_pow,
+    pow=pow_tilt)
+  b_X[abs(b_X[,1]) > M_lim, 1] <- 0 
+
+  b_Y <- poly_raw(
+    Y_obs, init_pow = init_pow, pow=pow_tilt)
+  
+  hellinger_distance_loss(
+    b_p=arr_est_beta_min,  
+    list_x= list(Y_obs, X_t),
+    list_bx= list(b_Y, b_X),
+    center_ker_r=arr_centers_r_theta[i,],
+    val_sigma_ker_r=hat_sigma_obs,
+    value_terms_r=arr_terms_r_theta[i,],
+    center_ker_s=arr_centers_s_theta[i,],
+    val_sigma_ker_s=hat_sigma_model,
+    value_terms_s=arr_terms_s_theta[i,],
+    theta = vec_theta_H[i],
+    bool_thr = F, trim_value_up=trm,
+    trim_value_down=.01)
+  
+})
+
+```
+
+
+```{r}
+
+# Plot results
+g1_H <- ggplot(
+  data=data.frame(theta=vec_theta_H, H=arr_est_H)) + 
+  geom_vline(xintercept = true_theta, col='indianred1', lwd=2)+
+  geom_segment(data=data.frame(
+    l_end=CI_RUI_H[1]-0.05,
+    u_end=CI_RUI_H[2]+0.05,
+    H=min(arr_est_H)),
+    aes(x=l_end, xend=u_end, 
+        y=H-.001, yend=H-.001), 
+    col="royalblue3", lwd=4)+
+  geom_line(aes(x=theta, y=H), lwd=1.5) +
+  geom_point(aes(x=theta[which.min(H)], y=min(H)), 
+             pch=23,
+             size=4, fill='gold1',  
+             col='black', stroke=1.5) +
+  theme_bw() + xlab(bquote(theta)) +
+  ylab(bquote(H^2~ "("~ p[theta~""~hat(beta)]~","~ p~")"))
+
+g1_H
+
+X_theta_beta_star <- rnorm(
+  n_s, vec_theta_H[ix_min], sd=sgma) 
+
+wt <- exp(poly_raw(X_theta_beta_star, 
+           init_pow = init_pow,
+           pow=pow_tilt) %*% arr_est_beta_min)
+
+X_theta_beta_star <- sample(
+  X_theta_beta_star, n_s, replace = T, 
+  prob = wt/sum(wt))
+
+
+df_hist_tilt <- data.frame(
+ x=c(Y_obs, X_theta[,ix_min], Y_obs, X_theta_beta_star),  
+ type=rep(c("observed", "model", "observed",
+            "tilted"),
+          c(n_s, n_s, n_s, n_s)), 
+ tilt=rep(c("1.before", "2.after"), c(n_s+n_s, 2*n_s))
+)
+
+c_theta_beta <- mean(exp(poly_raw(
+  rnorm(1e6, vec_theta_H[which.min(arr_est_H)],
+        sd=sgma), 
+  init_pow=init_pow, pow=pow_tilt) %*% arr_est_beta_min))
+ 
+
+data_lines <- data.frame(
+  x=seq(-5, 10, length.out=100)
+) %>% mutate(
+  model=dnorm(x, vec_theta_H[which.min(arr_est_H)], 
+              sd=sgma), 
+  tilted=dnorm(x, vec_theta_H[which.min(arr_est_H)], 
+               sd=sgma)*exp(
+                 poly_raw(x,init_pow=init_pow, pow=pow_tilt
+                          ) %*% arr_est_beta_min)/c_theta_beta
+) %>% pivot_longer(!x, values_to = "value", names_to = "type")
+  
+  
+g3 <- ggplot(data=df_hist_tilt, 
+             aes(x=x)) +
+  geom_histogram(
+    data=df_hist_tilt %>% 
+      filter(type=="observed"),
+    aes(y = ..density..,
+        fill=factor(type, levels = c(
+          "observed", "model", "tilted")), 
+        col=factor(type, levels = c(
+          "observed", "model", "tilted"))),
+    position="identity", show.legend = FALSE) +
+  geom_line(data=data_lines, 
+            aes(x, y=value, col=type),lwd=1.5, show_guide = FALSE)+
+  geom_vline(data=df_hist_tilt %>% 
+               group_by(type) %>%
+               summarize(x.mean=mean(x)) %>% 
+               ungroup(), 
+             aes(xintercept=x.mean, 
+                 col=factor(type, levels = c(
+                   "observed", "model", "tilted")),
+                 linewidth=factor(type, levels = c(
+                   "observed", "model", "tilted"))),
+             lty=1, alpha=1,
+             key_glyph = "path") +
+  theme_bw() +
+  theme(
+    strip.background = element_blank(),
+    strip.text = element_blank(),
+    legend.title = element_blank(), 
+    legend.position = "top") +
+  scale_fill_manual(
+    values = c(alpha("darkorange1", .25),
+               alpha("skyblue1", .25),
+               alpha("royalblue4", .25)), 
+    labels=c(bquote(p(x)), bquote(p[theta](x)),
+             bquote(p[theta](x)~e^(hat(beta)^T~b(x)))), 
+    name="legend")+
+  scale_linewidth_manual(
+    values = c(3,1.5,1.5), 
+    labels=c(bquote(p(x)), bquote(p[theta](x)),
+             bquote(p[theta](x)~e^(hat(beta)^T~b(x)))), 
+    name="legend")+
+  scale_color_manual(
+    values = c(alpha("darkorange1", .75),
+               alpha("skyblue1", 1),
+               alpha("royalblue4", 1)), 
+    labels=c(bquote(p(x)), bquote(p[theta](x)),
+             bquote(p[theta](x)~e^(hat(beta)^T~b(x)))), 
+    name="legend") 
+g3
+
+g_grid <- g1_H + g3 + plot_layout(
+  widths = c(1.5, 1.5))
+
+g_grid
+
+```
+
+
+
+# Appendix
+
+```{r}
+
+alpha_lev <- 0.05
+
+ci_rep_exp_tilt_loglik <- t(sapply(1:n_rep, function(i){
+  ci_ix <- which(arr_loglik[i,] >= max(arr_loglik[i,]) - qchisq(1-alpha_lev, df=1)/2)
+  c(min(vec_theta[ci_ix]), max(vec_theta[ci_ix]))
+}))
+
+arr_coverage_exptilt_loglilk <- (
+  true_theta >= ci_rep_exp_tilt_loglik[,1] 
+  & true_theta <= ci_rep_exp_tilt_loglik[,2])
+mean(arr_coverage_exptilt_loglilk)
+
+arr_length_exptilt_loglilk <- ci_rep_exp_tilt_loglik[,2] - ci_rep_exp_tilt_loglik[,1] 
+
+mean(arr_length_exptilt_loglilk)
+
+```
+
+### Bootstrap CS
+
+#### Fit the array around the minimizer
+
+```{r, warning=F}
+
+B <- 15
+
+set.seed(12012)
+
+arr_est_beta_b <- array(dim = c(n_rep, B, 2))
+arr_psi_b <- array(dim = c(n_rep, B))
+
+arr_hat_psi <- sapply(1:n_rep, function(r){
+  vec_theta[which.max(arr_loglik[r,])]
+})
+
+arr_hat_beta <- t(sapply(1:n_rep, function(r){
+  rep_arr_est_beta[r,which.max(arr_loglik[r,]),]
+}))
+  
+for(r in 1:n_rep){
+  
+  if(r%%2==0) print(r)
+  
+  Y_obs <- mat_Y_obs[r,]
+  
+  vec_theta_CS <- seq(
+    vec_theta[which.max(arr_loglik[r,])]-1, 
+    vec_theta[which.max(arr_loglik[r,])]+1, length.out=15)
+  
+  n_t_CS <- length(vec_theta_CS)
+    
+  for(b in 1:B){
+    
+    X_star <- sample(
+      Y_obs, n_s, replace = T)
+    
+    b_Y <- poly_raw(
+      X_star, init_pow=init_pow, pow=pow_tilt)
+    
+    bar_b_Y <- apply(b_Y, 2, sum)
+    
+    Z_theta_b <- rnorm(n_s)
+    
+    X_theta_b <- sapply(
+      1:n_t_CS, function(i){
+        Z_theta_b*sgma + vec_theta_CS[i] 
+    })
+    
+    Z_t_c_b <- rnorm(m_c_s)
+    
+    X_c_theta_likelihood_b <- sapply(
+      1:n_t_CS, function(i){
+        Z_t_c_b*sgma + vec_theta_CS[i] 
+    })
+
+    arr_est_beta_CS <- array(dim = c(n_t_CS,2))
+    arr_psi_CS <- array(dim = c(n_t_CS))
+    
+    for(i in 1:n_t_CS){
+      
+      b_X_b <- poly_raw(
+        X_c_theta_likelihood_b[,i], 
+        init_pow=init_pow, pow=pow_tilt)
+      
+      # bar_b_X <- apply(b_X, 2, sum)
+      
+      opt_results <- nlm(
+        function(bt){-(
+          bt %*% bar_b_Y 
+          - n_s*log(mean(exp((b_X_b) %*% bt))))},
+        p=rep(0, (pow_tilt-init_pow+1)),
+        print.level = 0,
+        hessian = F,
+        steptol = 1e-6)
+    
+      arr_est_beta_CS[i,] <- opt_results$estimate
+      arr_psi_CS[i] <- opt_results$minimum
+  
+    }
+    
+    arr_est_beta_b[r,b,] <- arr_est_beta_CS[
+      which.max(arr_psi_CS),]
+    
+      
+    Xtheta_tilt <- sapply(1:n_t_CS, function(i){
+      
+      x <- X_theta_b[,i]
+      
+      w <- exp(poly_raw(
+        x, init_pow = init_pow,
+        pow=pow_tilt) %*% arr_est_beta_CS[i,]
+      )
+    
+      sample(x, n_s, replace = T, prob=w/sum(w))
+    })
+    
+    df_Xthetabeta_SBI <- data.frame(
+      Xtheta_tilt
+    )
+    
+    colnames(df_Xthetabeta_SBI) <- vec_theta_CS
+    
+    df_Xthetabeta_SBI <- df_Xthetabeta_SBI %>% mutate(
+      sim = 1:n_s) %>%
+      pivot_longer(!sim, values_to = "x", 
+                   names_to = "theta") %>%
+      dplyr::select(-sim) %>%
+      mutate(theta=as.numeric(theta))
+      
+    
+    df_Xthetabeta_SBI <- bind_rows(
+      df_Xthetabeta_SBI %>% mutate(
+        y=rep(1, nrow(df_Xthetabeta_SBI))),
+      df_Xthetabeta_SBI %>% mutate(theta=sample(theta)) %>%
+        mutate(y=rep(0, nrow(df_Xthetabeta_SBI)))
+      )
+    
+    clf <- glm(
+      paste0("y~(poly(x,", 2,
+             ") + poly(theta,", 2,"))^2"), 
+      data=df_Xthetabeta_SBI, 
+      family = "binomial")
+    
+    arr_predict_profile_loglik <- sapply(
+      1:n_t_CS, function(i){
+        p <- predict(
+          clf, newdata=data.frame(
+            x=X_star, theta= vec_theta_CS[i]), 
+          type='response')
+        
+        sum(log(p)-log(1-p))
+      })
+    
+    arr_psi_b[r,b] <- vec_theta_CS[
+      which.max(arr_predict_profile_loglik)]
+    
+  }
+}
+
+  
+```
+
+### Results
+
+```{r}
+
+i <- 2
+S_2_beta <- apply(
+  sweep(arr_est_beta_b[i,,], 2, c(arr_hat_beta[i,]), "-")^2,
+  1, mean)
+
+S_2_theta <- mean((arr_psi_b[i,] - arr_hat_psi[i])^2)
+
+par(mfrow=c(1,3), mar=c(4.5, 3.25, .5, .5))
+plot( arr_hat_psi[1], 1, pch=19, xlim=c(1, 3),  cex=3,
+     xlab=bquote(mu), ylab="", yaxt='n', cex.lab=2, cex.axis=1.5)
+segments(
+  x0= arr_hat_psi[1]-qt(1-alpha_val/2, B)*sqrt(S_2_theta),
+  x1= arr_hat_psi[1]+qt(1-alpha_val/2, B)*sqrt(S_2_theta),
+  y0=1, lwd=4)
+abline(v=true_theta, col='red', lwd=2)
+
+plot(arr_hat_beta[1,1], 1, pch=19,
+     xlim=c(0, .1
+            ), cex=3, cex.lab=2, cex.axis=1.5,
+     xlab=bquote(beta[1]), ylab="", yaxt='n')
+       # c(min(arr_est_beta[,1]),
+       #      max(arr_est_beta[,1])))
+segments(
+  x0=arr_hat_beta[1,1]-qt(1-alpha_val/2, B)*sqrt(S_2_beta[1]),
+  x1=arr_hat_beta[1,1]+qt(1-alpha_val/2, B)*sqrt(S_2_beta[1]),
+  y0=1, lwd=4)
+abline(v=true_beta[1], col='red', lwd=2)
+abline(v=0, col='gray')
+
+plot(arr_hat_beta[1,2], 1, pch=19,
+     xlim=c(-.05, .0), 
+     cex=3, cex.lab=2, cex.axis=1.5,
+     xlab=bquote(beta[2]), ylab="", yaxt='n')
+            #min(arr_est_beta[,2]),
+            # max(arr_est_beta[,2])))
+segments(
+  x0=arr_hat_beta[1,2]-qt(1-alpha_val/2, B)*sqrt(S_2_beta[2]),
+  x1=arr_hat_beta[1,2]+qt(1-alpha_val/2, B)*sqrt(S_2_beta[2]),
+  y0=1, lwd=4)
+abline(v=true_beta[2], col='red', lwd=2)
+abline(v=0, col='gray')
+
+```
+

@@ -1,0 +1,1556 @@
+---
+title: "GMM example"
+author: "Lorenzo Tomaselli"
+date: "2025-07-16"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+
+library(tidyverse)
+library(class)
+
+```
+
+```{r}
+
+#' Function to generate data from gaussian mixture model
+rnorm_mixt <- function(
+    n, v_theta = c(1, -1), 
+    v_sd = c(1,1), p1=0.5, 
+    bool_outliers = F,
+    p_outliers = .1, outliers_val = 4.5){
+  
+  sim_gaussian_1 <- rnorm(n, mean = v_theta[1], sd=v_sd[1])
+  sim_gaussian_2 <- rnorm(n, mean = v_theta[2], sd=v_sd[2])
+  mixt_res <- rbern(n, prob=p1)
+  
+  sim_mixt_gaussian <- sim_gaussian_1
+  sim_mixt_gaussian[mixt_res==0] <- sim_gaussian_2[mixt_res==0]
+  
+  if(bool_outliers){
+    mixt_outliers <- rbern(n, prob=p_outliers)
+    sign_outliers <- rbern(sum(mixt_outliers), prob=.5)
+    sim_mixt_gaussian[mixt_outliers==1] <- outliers_val*(-1)^sign_outliers
+  }
+  
+  return(sim_mixt_gaussian)
+}
+
+#' Function to generate samples for the gaussian mixture model 
+#' each with parameters provided in a row of a dataframe (input thetas)
+rnorm_mixt_thetas <- function(
+    n, arr_theta = matrix(
+      c(mu1=1, mu2=3, sd1=1, sd2=1, p1=.2), 
+      nrow=1), 
+    bool_outliers = F, p_outliers = .1, 
+    outliers_val = 4.5){
+  
+  Z <- matrix(rnorm(2*n), ncol=2)
+  nt <- nrow(arr_theta)
+  
+  X_mixt <- sapply(1:nt, function(ti){
+    
+    mixt_res <- rep(c(0,1), c(
+      round(n*arr_theta[ti, 5]), 
+      n-round(n*arr_theta[ti, 5])))
+    
+    X <- array(dim=length(mixt_res)) 
+    
+    X[mixt_res==0] <- (
+      Z[mixt_res==0,1]*arr_theta[ti, 3] 
+      + arr_theta[ti, 1])
+    X[mixt_res==1] <- (
+      Z[mixt_res==1, 2]*arr_theta[ti, 4] 
+      + arr_theta[ti, 2])
+    
+    X
+  })
+  
+  if(bool_outliers){
+    mixt_outliers <- rbern(n, prob=p_outliers)
+    sign_outliers <- rbern(sum(mixt_outliers), prob=.5)
+    sim_mixt_gaussian[mixt_outliers==1] <- outliers_val*(-1)^sign_outliers
+  }
+  
+  return(X_mixt[sample(1:n, n),])
+}
+
+dnorm_mixt <- function(
+    vect_x, v_theta = c(-1, 1), 
+    v_sd = c(1,1), p_1=0.5){
+  
+  dnorm_1 <- dnorm(
+    vect_x, mean = v_theta[1], sd=v_sd[1])
+  dnorm_2 <- dnorm(
+    vect_x, mean = v_theta[2], sd=v_sd[2])
+  
+  return(dnorm_1*p_1+dnorm_2*(1-p_1))
+}
+
+
+# Define functions for density ratio estimation adapted from
+# github.com/hoxo-m/densratio
+K_gaussian <- function(x, ci, sigma){
+  
+  t(sapply(1:length(x), function(i){
+    exp(-(x[i]-ci)^2/(2*sigma^2))
+    }))
+  
+}
+
+functions_LS_ratio_estimation <- function(
+    xn, xd, sigma, b=100, 
+    sample_cntr = T, 
+    sample_num = T, sample_mix = F,
+    min_center=-10, 
+    max_center=10, 
+    vec_centers = NULL, add_extr = F){
+  
+  b <- min(b, length(xn))
+  
+  if(sample_cntr){
+    if(sample_num){
+      sample_d <- xn
+    }else if(sample_mix){
+      
+      sample_d <- c(xn, xd)
+    
+    }else{
+      
+      sample_d <- xd
+    
+    }
+    
+    ci <- sample(sample_d, b)
+    
+    if(add_extr) ci <- c(min_center, ci, max_center)
+    
+  }else if(is.null(vec_centers)){
+    
+    ci <- seq(min(xn, xd, min_center,na.rm = T), 
+              max(xn, xd, max_center,na.rm = T), length.out=b)
+    
+  }else{
+    
+    ci <- vec_centers
+    
+    if(add_extr) ci <- c(
+      min_center, ci, max_center)
+    
+    b <- length(vec_centers)
+  }
+  
+  phi_n <- K_gaussian(xn, ci, sigma)
+  phi_d <- K_gaussian(xd, ci, sigma)
+  
+  return(list(
+    H = t(phi_d) %*% phi_d/length(xd),
+    h = apply(phi_n, 2, mean),
+    Xn = phi_n,
+    Xd = phi_d, 
+    ci = ci
+  ))
+}
+
+# Gaussian mixture model likelihood function
+GMM_loglikelihood <- function(vec_x, theta= 2*c(-1,1), sdval=1, 
+                           prob_mix = 0.5){
+  
+  sum(log(apply((sapply(
+    theta, function(i) dnorm(vec_x, i, sdval))
+    *c(1-prob_mix,prob_mix)),
+    1, sum)))
+  
+}
+
+```
+
+
+# Complex GMM example (same mus for the mixture components, mu1=mu2)
+## Generate data
+
+```{r}
+
+set.seed(102030)
+
+n_s <- 3000
+n_s_g <- 15000
+alpha_lev <- 0.05
+true_theta <- c(0, 0)
+true_sigma <- c(.5, .5)
+true_p_1 <- .3
+
+true_params <- matrix(
+  c(true_theta, true_sigma, true_p_1), 
+  nrow=1)
+
+Y <- rnorm_mixt(
+  n_s, v_theta = true_theta, 
+  v_sd = true_sigma, p1 = true_p_1)
+
+# hist(Y, breaks = 20)
+
+```
+
+### Define dataframe of GMM parameters (thetas)
+
+```{r}
+
+df_grid <- expand.grid(list(
+  mu1=sort(c(seq(-3.5, -.05, length.out=8),
+             true_params[1])),
+  mu2=sort(c(seq(0.05, 3.5, length.out=8),
+             true_params[2])),
+  sd1=sort(c(seq(0.1, 1.5, length.out=8),
+             true_params[3])),
+  p1=seq(0.01, 1,  length.out=5)
+))
+
+df_grid <- df_grid %>% mutate(
+  sd2=sd1) %>%
+  dplyr::select(mu1,mu2,sd1,sd2,p1)
+
+```
+
+### Generate data from the model (X_theta)
+
+```{r}
+set.seed(12345)
+
+X_theta <- rnorm_mixt_thetas(
+  n_s, arr_theta = as.matrix(df_grid)
+)
+min(apply(X_theta, 2, min))
+max(apply(X_theta, 2, max))
+max(apply(X_theta, 2, sd))
+
+mu_g <- 0
+sd_g <- round(max(apply(X_theta, 2, sd)))*1.25
+X_g <- rnorm(n_s_g, 0, sd_g)
+
+# hist(X_theta[10:1500,1500], probability = T, breaks=25)
+# hist(X_g, probability = T, breaks=25, 
+#      col=alpha("blue", 0.5), add=T)
+
+```
+
+```{r}
+
+set.seed(102030)
+
+n_t <- nrow(df_grid)
+n_rep <- 50
+
+mat_Y_obs <- sapply(1:n_rep, function(i){
+  rnorm_mixt_thetas(
+    n_s, arr_theta = true_params)
+})
+
+```
+
+
+```{r}
+
+xax <- seq(min(mat_Y_obs[,1]), max(mat_Y_obs[,1]), length.out=100)
+y_comp_1 <- true_p_1*dnorm(x=xax,mean = true_theta[1], sd=true_sigma[1])
+y_comp_2 <- (1-true_p_1)*dnorm(x=xax, mean = true_theta[2], sd=true_sigma[2])
+
+par(lwd=4, bg=NA, mar=c(6, 5, 4, 1))
+hist(mat_Y_obs[,1], breaks=20, col=alpha('orange1', .25), 
+     lwd=2, 
+     border = 'darkorange1',
+     probability = T, main = '', xlab = '')
+mtext("Y", side=1, line = -3.5, outer = T)
+segments(x0=true_theta[2], x1=true_theta[2],
+         y0=0, y1=max(y_comp_2), col='navyblue', lwd=6)
+segments(x0=true_theta[1], x1=true_theta[1],
+         y0=0, y1=max(y_comp_1), col='skyblue2', lwd=6)
+lines(x=xax, y=y_comp_1,
+      col="skyblue2", lwd=6)
+lines(x=xax, y=y_comp_2,
+      col="navyblue", lwd=6)
+
+```
+
+
+```{r}
+#' Generate data from the model or reference distribution for estimation of 
+#' density ratios
+set.seed(1234)
+gam_par <- 1
+
+delta_weight <- .01
+
+ntrain <- 5000
+
+n_t <- nrow(df_grid)
+
+X_g_train <- rnorm(
+  ntrain, mean = 0, sd=sd_g)
+
+Y_theta_train <- rnorm_mixt_thetas(
+  ntrain, arr_theta = as.matrix(df_grid)
+)
+  
+```
+
+## CV procedure for hyperparameters of the density ratio terms
+
+```{r}
+# CV procedure adapted from github.com/hoxo-m/densratio
+
+# Parameters to be cross-validated
+sigma_vals <- c(
+  10^seq(-3, 1), 5*10^seq(-3, 1))
+
+lambda_vals <- c(
+  10^seq(-3, 1), 5*10^seq(-3, 1))
+
+b_vals <- c(51, 101) 
+
+# Sample size
+n_m <- n_s
+
+nd <- n_m %/% (3/2)
+nn <- n_m %/% (3/2)
+
+cv_d <- sd_g
+
+x_n <- sample(Y_theta_train[,1550], nn, replace=T)#Suggestion: use data generated GMM with two distinct components for it to be more flexible
+
+x_d <- rnorm(nd, mean = mu_g, sd = sd_g)
+
+arr_val_LOOCV <- array(
+  dim=c(length(sigma_vals), 
+        length(lambda_vals), 
+        length(b_vals)))
+
+min_center <- -10
+max_center <- 10
+
+for(ib in 1:length(b_vals)){
+  
+  b <- b_vals[ib]
+  print(b)
+  
+  for(j in 1:length(lambda_vals)){
+    for(k in 1:length(sigma_vals)){
+      
+      list_res_LOOC <- functions_LS_ratio_estimation(
+        x_n, x_d, sigma_vals[k], b=b, 
+        sample_cntr = F, 
+        min_center=min_center,
+        max_center=max_center,
+        )
+        
+      lambda <- lambda_vals[j]
+      h <- list_res_LOOC$h
+      H <- list_res_LOOC$H
+      Xd <- t(list_res_LOOC$Xd)
+      Xn <- t(list_res_LOOC$Xn)
+      
+      hat_B <- H + lambda*(nd-1)/nd * diag(1, b)
+      hat_Bm1 <- solve(hat_B)
+      hat_B0 <- (
+        hat_Bm1 %*% h %*% t(rep(1, nn))
+        + hat_Bm1 %*% Xd %*% diag(
+          c((t(h) %*% hat_Bm1 %*% Xd)/(
+            nd*t(rep(1,nn))-t(rep(1,b))%*%(Xd*(hat_Bm1 %*% Xd))))))
+      
+      hat_B1 <- (
+        hat_Bm1 %*% Xn
+        + hat_Bm1 %*% Xd %*% diag(
+          c((t(rep(1, b)) %*% (Xn * (hat_Bm1 %*% Xd)))/(
+            nd*t(rep(1,nn))-t(rep(1,b))%*%(Xd*(hat_Bm1 %*% Xd))))))
+      
+      hat_B2 <- (nd-1)/(nd*(nn-1))*(nn*hat_B0 - hat_B1)
+      hat_B2[hat_B2 < 0] <- 0
+      
+      wd <- t(t(rep(1,b))%*%(Xd*hat_B2))
+      wn <- t(t(rep(1,b))%*%(Xn*hat_B2))
+      
+      arr_val_LOOCV[k,j, ib] <- t(wd)%*%wd/(2*nd) - t(rep(1,nn))%*%wn/nn
+      
+    }
+  }
+}
+
+idx_min_LOOCV <- which(arr_val_LOOCV == min(arr_val_LOOCV), arr.ind=TRUE) 
+hat_sigma <- sigma_vals[idx_min_LOOCV[1]]
+hat_lambda <- lambda_vals[idx_min_LOOCV[2]]
+hat_b <- b <- b_vals[idx_min_LOOCV[3]]
+
+## Plot estimated density ratio for some theta
+# ix_different <-1550# 1220#220#2150#5260#4291
+# ix_true <- which.min(
+#   apply(sweep(df_grid, 2, true_params, "-")^2, 1, sum))
+# 
+# list_vals <- functions_LS_ratio_estimation(
+#   X_theta[,ix_different], x_d, sigma=hat_sigma, b=b, 
+#   sample_cntr = F, 
+#   min_center = min_center, 
+#   max_center = max_center)
+# 
+# hat_beta_mat <- c(
+#   solve(list_vals$H + hat_lambda*diag(rep(1, b))) %*% list_vals$h)
+# 
+# hat_beta_mat[hat_beta_mat < 0] <- 0 
+# 
+# xaxis <- seq(-5, 6, .1)
+# 
+# hat_r <- K_gaussian(
+#   xaxis, list_vals$ci, hat_sigma
+#   ) %*% hat_beta_mat
+# 
+# plot(xaxis, hat_r, lwd=2,
+#      type='l', xlab='x', ylab='r(x)')
+# lines(
+#   xaxis, (dnorm(xaxis, df_grid[ix_different,1], sd=df_grid[ix_different,3])*df_grid[ix_different,5]
+#           + dnorm(xaxis, df_grid[ix_different,2], sd=df_grid[ix_different,4])*(
+#             1-df_grid[ix_different,5]
+#           ))/dnorm(
+#   xaxis, mean = 0, sd = cv_d),
+#   col='red', lwd = 2)
+
+# list_vals <- functions_LS_ratio_estimation(
+#   X_theta[,ix_true], x_d, sigma=hat_sigma, b=b, 
+#   sample_cntr = F, 
+#   min_center = min_center, 
+#   max_center = max_center)
+# 
+# hat_beta_mat <- c(
+#   solve(list_vals$H + hat_lambda*diag(rep(1, b))) %*% list_vals$h)
+# 
+# hat_beta_mat[hat_beta_mat < 0] <- 0 
+# 
+# xaxis <- seq(-5, 6, .1)
+# 
+# hat_r <- K_gaussian(
+#   xaxis, list_vals$ci, hat_sigma
+#   ) %*% hat_beta_mat
+# 
+# plot(xaxis, hat_r, lwd=2,
+#      type='l', xlab='x', ylab='r(x)')
+# lines(density(X_theta[,ix_true]),
+#   col='red', lwd = 2)
+
+```
+
+## Discrepancy-based approach
+### Efficient L2
+#### Estimate density ratios terms
+
+```{r, warning=F}
+
+set.seed(1234)
+delta_weight <- .01
+n_rep <- 1 # we only focus on the first set of generated data (from true distribution)
+obs_Y <-  mat_Y_obs[,1]
+
+# Estimate ratio data/g
+arr_terms_r <- array(dim=c(n_rep, b))
+arr_centers_r <- array(dim=c(n_rep, b))   
+
+list_vals_1 <- functions_LS_ratio_estimation(
+ obs_Y, X_g_train, 
+  sigma=hat_sigma, b=b, sample_cntr=F, 
+  min_center = min_center, 
+  max_center = max_center
+  )
+
+hat_beta_mat_1 <- c(
+  solve(list_vals_1$H + hat_lambda*diag(
+    rep(1, b))) %*% list_vals_1$h)
+
+hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+
+arr_terms_r <- hat_beta_mat_1
+arr_centers_r <- list_vals_1$ci
+
+```
+
+```{r, warning=F}
+
+set.seed(1234)
+
+gam_par <- 1
+delta_weight <- .01
+
+arr_terms_s <- array(dim=c(n_t, b))
+arr_centers_s <- array(dim=c(n_t, b))   
+
+for(i in 1:n_t){
+  
+  list_vals_1 <- functions_LS_ratio_estimation(
+    Y_theta_train[,i], X_g_train, 
+    sigma=hat_sigma, b=b, 
+    sample_cntr = F, 
+    min_center = min_center, 
+    max_center = max_center)
+  
+  hat_beta_mat_1 <- c(
+    solve(list_vals_1$H + hat_lambda*diag(
+      rep(1, b))) %*% list_vals_1$h)
+  
+  hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+  
+  arr_terms_s[i,] <- hat_beta_mat_1
+  
+  arr_centers_s[i,] <- list_vals_1$ci
+  
+}
+
+```
+
+#### Relative fit confidence sets
+
+```{r}
+
+gamma_val <- 1
+set.seed(1234)
+
+# Sample splitting in D0 and D1 for relative fit sets
+ix_0 <-  sample(n_s, (n_s%/%2), replace = F)
+ix_1 <- (1:n_s)[!(1:n_s %in% ix_0)]
+
+mat_0 <- array(dim=c(n_s%/%2, n_t))
+arr_1 <- array(dim=n_t)
+
+for(i in 1:n_t){
+
+  t1 <- (1+gamma_val)*(
+    (K_gaussian(
+      X_theta[,i],
+      arr_centers_s[i,], hat_sigma
+      ) %*% arr_terms_s[i,])*dnorm(
+        X_theta[,i], 
+        mean=mu_g, sd=sd_g)
+    )^gamma_val
+    
+    t2 <- -gamma_val*(1+1/gamma_val)*(
+      (K_gaussian(
+        X_theta[,i],
+        arr_centers_r, hat_sigma
+        ) %*% arr_terms_r)*((
+          K_gaussian(
+            X_theta[,i],
+            arr_centers_s[i,], hat_sigma
+            ) %*% arr_terms_s[i,])^(
+          gamma_val-1))*(
+            dnorm(X_theta[,i],
+                  mean=mu_g, sd=sd_g)^gamma_val))
+    
+    t3 <- -(1+1/gamma_val)*(
+      ((K_gaussian(
+        obs_Y,
+        arr_centers_s[i,], hat_sigma
+        ) %*% arr_terms_s[i,])*dnorm(
+          obs_Y, mean=mu_g,
+          sd=sd_g))^gamma_val)
+    
+    t4 <- -gamma_val*(
+      (dnorm(X_g, mean=mu_g,
+             sd=sd_g)^gamma_val
+       )*(
+         K_gaussian(
+          X_g, arr_centers_s[i,], hat_sigma
+          ) %*% arr_terms_s[i,]
+       )^(gamma_val+1))
+    
+    t5 <- +gamma_val*(1+1/gamma_val)*(
+      (K_gaussian(
+          X_g, arr_centers_r, hat_sigma
+          ) %*% arr_terms_r)*(
+        (K_gaussian(
+          X_g, arr_centers_s[i,], hat_sigma
+          ) %*% arr_terms_s[i,])^gamma_val
+        )*(dnorm(X_g, mean=mu_g, sd=sd_g))^gamma_val)
+   
+  mat_0[,i] <- (
+    t1[ix_0] + t2[ix_0] + t3[ix_0] + t4[ix_0] + t5[ix_0])
+    
+  
+  arr_1[i] <- (
+    mean(t1[ix_1]) + mean(t2[ix_1]) + mean(t3[ix_1]) 
+    + mean(t4[ix_1]) + mean(t5[ix_1]))
+  
+}
+  
+arr_L2_efficient <- apply(
+  mat_0, 2, mean)
+
+ix_min_1 <- which.min(arr_1)
+
+T_i <- (
+  sweep(mat_0, 1,
+        mat_0[,ix_min_1], "-") 
+        + delta_weight*array(
+          rnorm(prod(dim(mat_0))),
+          dim=dim(mat_0)))
+
+T_bar <- apply(T_i, 2, mean)
+
+hat_s2_p_delta <- apply(
+  sweep(T_i, 2, T_bar, '-')^2,
+  2, mean)
+
+bool_cs <- T_bar < qnorm(1-alpha_lev)*sqrt(hat_s2_p_delta/(length(ix_0)))
+
+df_CI <- df_grid[
+  bool_cs, ] 
+  
+df_CI <- rbind(
+ apply(df_CI, 2, min), 
+ apply(df_CI, 2, max))
+    
+bool_RUI_L2_efficient <- bool_cs 
+
+```
+
+
+```{r}
+
+ix_true <- which.min(
+  apply(sweep(df_grid, 2, true_params, "-")^2,
+        1, sum))
+## Exploratory plots
+
+# df_grid %>% ggplot(
+#   aes(x=mu1, y=mu2)) +
+#   geom_point(col='gray85', alpha=0.2, size=3) +
+#   geom_point(data=df_grid[bool_cs,], size=3) +
+#   theme_bw() + geom_point(
+#     data=df_grid[ix_true,], col='green',
+#     shape=9, size=2, stroke=.75
+#   ) + geom_point(
+#     data=df_grid[ix_min_1,], col='red',
+#     shape=9, size=2, stroke=.75
+#   ) +
+#   xlab(bquote(mu[1])) +
+#   ylab(bquote(mu[2]))
+# 
+# df_grid %>% ggplot(
+#   aes(x=mu1, y=sd1)) +
+#   geom_point(col='gray85', alpha=0.2, size=3) +
+#   geom_point(data=df_grid[bool_cs,], size=3) +
+#   geom_point(
+#     data=df_grid[ix_true,], col='green',
+#     shape=9, size=2, stroke=.75
+#   ) + geom_point(
+#     data=df_grid[ix_min_1,], col='red',
+#     shape=9, size=2, stroke=.75
+#   )+
+#   theme_bw() + xlab(bquote(mu[1])) +
+#   ylab(bquote(sigma[1]))
+# 
+# 
+# df_grid %>% ggplot(
+#   aes(x=mu2, y=sd2)) +
+#   geom_point(col='gray85', alpha=0.2, size=3) +
+#   geom_point(data=df_grid[bool_cs,], size=3) +
+#   geom_point(
+#     data=df_grid[ix_true,], col='green',
+#     shape=9, size=2, stroke=.75
+#   ) + geom_point(
+#     data=df_grid[ix_min_1,], col='red',
+#     shape=9, size=2, stroke=.75
+#   ) +
+#   theme_bw() + xlab(bquote(mu[2])) +
+#   ylab(bquote(sigma[2]))
+# 
+# df_grid %>% ggplot(
+#   aes(x=mu1, y=p1)) +
+#   geom_point(col='gray85', alpha=0.2, size=3) +
+#   geom_point(data=df_grid[bool_cs,], size=3) +
+#   geom_point(
+#     data=df_grid[ix_true,], col='green',
+#     shape=9, size=2, stroke=.75
+#   ) + geom_point(
+#     data=df_grid[ix_min_1,], col='red',
+#     shape=9, size=2, stroke=.75
+#   ) +
+#   theme_bw() + xlab(bquote(mu[1])) +
+#   ylab(bquote(p[1]))
+
+```
+
+#### Plot CS when mu1 = mu2
+
+```{r}
+
+df_test_grid <- rbind(
+  expand.grid(list(
+    mu1=c(seq(min(df_grid$mu1), 
+              max(df_grid$mu1),
+              length.out=250)),
+    mu2=c(seq(min(df_grid$mu2), 
+              max(df_grid$mu2),
+              length.out=250))))
+  )
+
+df_grid_cs_mu <- unique(
+  df_grid %>%
+    dplyr::select(mu1, mu2)
+)
+
+cs_vals <- unique(
+  df_grid[bool_cs,] %>% 
+   dplyr::select(mu1, mu2))
+
+df_grid_cs_mu$cs <- 1*(do.call(paste0, df_grid_cs_mu) %in% do.call(paste0, cs_vals))
+
+logreg <- glm(cs~(mu1+mu2)^2, data=df_grid_cs_mu, family=binomial)
+
+df_test_grid$predict <- (predict(logreg, newdata = df_test_grid,
+        type="response") >= 0.5)*1
+
+
+g1 <- df_test_grid %>% ggplot() +
+  geom_point(
+    aes(x=mu1, y=mu2, 
+        col=as.factor(predict))) +
+  theme_bw() +
+  xlab(bquote(mu[1])) +
+  ylab(bquote(mu[2])) +
+  theme(legend.position = "none") +
+  scale_color_manual(
+    values = c(alpha("white", 0),
+               alpha("royalblue1",
+                     1))
+  ) + geom_point(
+    aes(x=mu1, y=mu2),
+    data=df_grid[ix_true,], 
+    col='indianred1',
+    shape=15, size=6, stroke=1.5
+  ) + geom_point(
+    aes(x=mu1, y=mu2),
+    data=df_grid[ix_min_1,], 
+    col='black',
+    fill='gold1',
+    shape=23, size=4, 
+    stroke=1.25
+  )  + theme(
+    text=element_text(size=14)
+  )
+
+g1
+
+df_test_grid <- rbind(
+  expand.grid(list(
+    mu1=c(seq(min(df_grid$mu1), 
+              max(df_grid$mu1),
+              length.out=250)),
+    sd1=c(seq(min(df_grid$sd1), 
+              max(df_grid$sd1),
+              length.out=250))))
+  )
+
+df_grid_cs_mu <- unique(
+  df_grid %>%
+    dplyr::select(mu1, sd1)
+) %>%
+  mutate(mu1=round(mu1,2),
+         sd1=round(sd1,2))
+
+cs_vals <- unique(
+  df_grid[bool_cs,] %>% 
+   dplyr::select(mu1, sd1)) %>%
+  mutate(mu1=round(mu1,2),
+         sd1=round(sd1,2))
+
+df_grid_cs_mu$cs <- 1*(do.call(paste0, df_grid_cs_mu) %in% do.call(
+  paste0, cs_vals))
+
+df_grid_cs_mu %>% ggplot() +
+  geom_point(
+    aes(x=mu1,y=sd1,
+        col=factor(cs))) + theme_bw()
+
+logreg <- glm(
+  cs~poly(mu1, 3)+poly(sd1,3) +
+    poly((mu1+sd1)^2,5),#+(mu1+sd1)^2,
+              data=df_grid_cs_mu, family=binomial)
+
+df_test_grid$predict <- (
+  predict(logreg, 
+          newdata = df_test_grid,
+          type="response") >= 0.5)*1
+
+
+g2 <- df_test_grid %>% ggplot() +
+  geom_point(
+    aes(x=mu1, y=sd1, 
+        col=as.factor(predict))) +
+  theme_bw() +
+  xlab(bquote(mu[1])) +
+  ylab(bquote(sigma)) +
+  theme(legend.position = "none") +
+  scale_color_manual(
+    values = c(alpha("white", 0),
+               alpha("royalblue1",
+                     1))
+  ) + geom_point(
+    aes(x=mu1, y=sd1),
+    data=df_grid[ix_true,], 
+    col='indianred1',
+    shape=15, size=6, stroke=1.5
+  ) + geom_point(
+    aes(x=mu1, y=sd1),
+    data=df_grid[ix_min_1,], 
+    col='black',
+    fill='gold1',
+    shape=23, size=4, 
+    stroke=1.25
+  )  + theme(
+    text=element_text(size=14)
+  )
+g2
+
+df_test_grid <- rbind(
+  expand.grid(list(
+    mu1=c(seq(min(df_grid$mu1), 
+              max(df_grid$mu1),
+              length.out=250)),
+    p1=c(seq(min(df_grid$p1), 
+              max(df_grid$p1),
+              length.out=250))))
+  )
+
+df_grid_cs_mu <- unique(
+  df_grid %>%
+    dplyr::select(mu1, p1)
+) %>%
+  mutate(mu1=round(mu1,2),
+         p1=round(p1,2))
+
+cs_vals <- unique(
+  df_grid[bool_cs,] %>% 
+   dplyr::select(mu1, p1)) %>%
+  mutate(mu1=round(mu1,2),
+         p1=round(p1,2))
+
+df_grid_cs_mu$cs <- 1*(do.call(paste0, df_grid_cs_mu) %in% do.call(
+  paste0, cs_vals))
+
+df_grid_cs_mu %>% ggplot() +
+  geom_point(
+    aes(x=mu1,y=p1,
+        col=factor(cs))) + theme_bw()
+
+logreg <- glm(
+  cs~(mu1+p1)^2,#+(mu1+sd1)^2,
+              data=df_grid_cs_mu, family=binomial)
+
+df_test_grid$predict <- (
+  predict(logreg, 
+          newdata = df_test_grid,
+          type="response") >= 0.5)*1
+
+
+g3 <- df_test_grid %>% ggplot() +
+  geom_point(
+    aes(x=mu1, y=p1, 
+        col=as.factor(predict))) +
+  theme_bw() +
+  xlab(bquote(mu[1])) +
+  ylab(bquote(p[1])) +
+  theme(legend.position = "none") +
+  scale_color_manual(
+    values = c(alpha("white", 0),
+               alpha("royalblue1",1))
+  ) + geom_point(
+    aes(x=mu1, y=p1),
+    data=df_grid[ix_true,], 
+    col='indianred1',
+    shape=15, size=6, stroke=1.5
+  ) + geom_point(
+    aes(x=mu1, y=p1),
+    data=df_grid[ix_min_1,], 
+    col='black',
+    fill='gold1',
+    shape=23, size=4, 
+    stroke=1.25
+  ) + theme(
+    text=element_text(size=14)
+  )
+
+g3
+
+gridplot <- gridExtra::grid.arrange(
+  g1,g2,g3, nrow=1
+)
+ 
+```
+
+```{r}
+
+#' Comparing hist estimated minimizer of discrepancy 
+#' vs truth 
+ix <- 1
+df_grid[which(bool_cs)[ix],]
+hist(X_theta[,which(bool_cs)[ix]], breaks=30, 
+     probability = T, main = "", 
+     xlab="Y", ylim=c(0, 1))
+hist(X_theta[,ix_true], breaks=30, 
+     probability = T, add=T, col=alpha("blue", .25))
+legend('topright', legend=c(bquote(Y[obs]), bquote(Y[theta])), 
+       fill=c(alpha("blue", .5), "gray"))
+
+df_grid[ix_min_1,]
+hist(X_theta[,ix_min_1], breaks=30, 
+     probability = T)
+hist(X_theta[,ix_true], breaks=30, main = "", 
+     xlab="Y", 
+     probability = T, add=T, col=alpha("blue", .25))
+
+```
+
+### Hellinger Discrepancy
+#### CV procedure for hyperparameters of the density ratio terms (can use the ones already estimated above)
+
+```{r}
+# CV procedure adapted from github.com/hoxo-m/densratio
+
+# Step 1 
+## Estimate hat theta from Y1
+# sigma_vals <- c(
+#   10^seq(-2, 1), 5*10^seq(-2, 1)
+#   #0.001, .005, 
+#   # 0.01, .05, .075,
+#   # .1, .25, .3, .5, .75, 
+#   # 1, 2, 5
+#   )
+# lambda_vals <- c(
+#   10^seq(-2, 1), 5*10^seq(-2, 1))
+# 
+# b_vals <- c(#10, 15, 25, 
+#             51, 101) 
+# #act_theta <- 1.25
+# n_m <- n_s#*2
+# 
+# nd <- n_m %/% 2
+# nn <- n_m %/% 2
+# #scale_cauchy <- 5
+# cv_d <- 2#sd_g
+# 
+# # obs_Y <- mat_Y_obs[,1]
+# 
+# x_n <- sample(Y_theta_train[,1550], nn,
+#               replace=T)#obs_Y, nn, replace = T)
+#   
+# # theta_rel <- t(sapply(1:nd, function(i){
+# #   rmultinom(1, 1, 1/n_t*rep(1, n_t))
+# # }))
+# 
+# x_d <- rnorm(
+#   nd, mean = 0,
+#   sd = sd_g)
+# 
+# #rnorm(nd, mean = 2.5, sd=2)#rcauchy(nd, scale = scale_cauchy)+2.5
+# 
+# arr_val_LOOCV <- array(
+#   dim=c(length(sigma_vals), 
+#         length(lambda_vals), 
+#         length(b_vals)))
+# 
+# for(ib in 1:length(b_vals)){
+#   
+#   b <- b_vals[ib]
+#   print(b)
+#   
+#   for(j in 1:length(lambda_vals)){
+#     for(k in 1:length(sigma_vals)){
+#       
+#       list_res_LOOC <- functions_LS_ratio_estimation(
+#         x_n, x_d, sigma_vals[k], b=b, 
+#         sample_cntr = F, 
+#         min_center=min_center,
+#         max_center=max_center,
+#         )
+#         
+#       lambda <- lambda_vals[j]
+#       h <- list_res_LOOC$h
+#       H <- list_res_LOOC$H
+#       Xd <- t(list_res_LOOC$Xd)
+#       Xn <- t(list_res_LOOC$Xn)
+#       
+#       hat_B <- H + lambda*(nd-1)/nd * diag(1, b)
+#       hat_Bm1 <- solve(hat_B)
+#       hat_B0 <- (
+#         hat_Bm1 %*% h %*% t(rep(1, nn))
+#         + hat_Bm1 %*% Xd %*% diag(
+#           c((t(h) %*% hat_Bm1 %*% Xd)/(
+#             nd*t(rep(1,nn))-t(rep(1,b))%*%(Xd*(hat_Bm1 %*% Xd))))))
+#       
+#       hat_B1 <- (
+#         hat_Bm1 %*% Xn
+#         + hat_Bm1 %*% Xd %*% diag(
+#           c((t(rep(1, b)) %*% (Xn * (hat_Bm1 %*% Xd)))/(
+#             nd*t(rep(1,nn))-t(rep(1,b))%*%(Xd*(hat_Bm1 %*% Xd))))))
+#       
+#       hat_B2 <- (nd-1)/(nd*(nn-1))*(nn*hat_B0 - hat_B1)
+#       hat_B2[hat_B2 < 0] <- 0
+#       
+#       wd <- t(t(rep(1,b))%*%(Xd*hat_B2))
+#       wn <- t(t(rep(1,b))%*%(Xn*hat_B2))
+#       
+#       arr_val_LOOCV[k,j, ib] <- t(wd)%*%wd/(2*nd) - t(rep(1,nn))%*%wn/nn
+#       
+#     }
+#   }
+# }
+# 
+# idx_min_LOOCV <- which(arr_val_LOOCV == min(arr_val_LOOCV), arr.ind=TRUE) 
+# hat_sigma <- sigma_vals[idx_min_LOOCV[1]]
+# hat_lambda <- lambda_vals[idx_min_LOOCV[2]]
+# hat_b <- b <- b_vals[idx_min_LOOCV[3]]
+
+```
+
+```{r}
+# 
+# ix_different <-1550# 1220#220#2150#5260#4291
+# ix_true <- which.min(
+#   apply(sweep(df_grid, 2, true_params, "-")^2, 1, sum))
+# 
+# list_vals <- functions_LS_ratio_estimation(
+#   X_theta[,ix_different], x_d, sigma=hat_sigma, b=b, 
+#   sample_cntr = F, 
+#   min_center = min_center, 
+#   max_center = max_center)
+# 
+# hat_beta_mat <- c(
+#   solve(list_vals$H + hat_lambda*diag(rep(1, b))) %*% list_vals$h)
+# 
+# hat_beta_mat[hat_beta_mat < 0] <- 0 
+# 
+# xaxis <- seq(-5, 6, .1)
+# 
+# hat_r <- K_gaussian(
+#   xaxis, list_vals$ci, hat_sigma
+#   ) %*% hat_beta_mat
+# 
+# plot(xaxis, hat_r, lwd=2,
+#      type='l', xlab='x', ylab='r(x)')
+# lines(
+#   xaxis, (dnorm(xaxis, df_grid[ix_different,1], sd=df_grid[ix_different,3])*df_grid[ix_different,5]
+#           + dnorm(xaxis, df_grid[ix_different,2], sd=df_grid[ix_different,4])*(
+#             1-df_grid[ix_different,5]
+#           ))/dnorm(
+#   xaxis, mean = 0, sd = cv_d),
+#   col='red', lwd = 2)
+# # legend('bottomright', 
+# #        legend = c(bquote(hat(r)(x)),
+# #                   bquote(r(x))),
+# #        col=c('black', 'red'), lwd= 2)
+# 
+# list_vals <- functions_LS_ratio_estimation(
+#   X_theta[,ix_true], x_d, sigma=hat_sigma, b=b, 
+#   sample_cntr = F, 
+#   min_center = min_center, 
+#   max_center = max_center)
+# 
+# hat_beta_mat <- c(
+#   solve(list_vals$H + hat_lambda*diag(rep(1, b))) %*% list_vals$h)
+# 
+# hat_beta_mat[hat_beta_mat < 0] <- 0 
+# 
+# xaxis <- seq(-5, 6, .1)
+# 
+# hat_r <- K_gaussian(
+#   xaxis, list_vals$ci, hat_sigma
+#   ) %*% hat_beta_mat
+# 
+# plot(xaxis, hat_r, lwd=2,
+#      type='l', xlab='x', ylab='r(x)')
+# lines(density(X_theta[,ix_true]),
+#   col='red', lwd = 2)
+# # legend('bottomright', 
+# #        legend = c(bquote(hat(r)(x)),
+# #                   bquote(r(x))),
+# #        col=c('black', 'red'), lwd= 2)
+
+```
+
+#### Estimate density ratios terms
+```{r, warning=F}
+
+set.seed(1234)
+delta_weight <- .01
+
+# Estimate ratio data/g
+list_vals_1 <- functions_LS_ratio_estimation(
+  obs_Y, X_g_train, 
+  sigma=hat_sigma, b=b, sample_cntr=F, 
+  min_center = min_center, 
+  max_center = max_center
+  )
+
+hat_beta_mat_1 <- c(
+  solve(list_vals_1$H + hat_lambda*diag(
+    rep(1, b))) %*% list_vals_1$h)
+
+hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+
+arr_terms_r <- hat_beta_mat_1
+arr_centers_r <- list_vals_1$ci
+
+```
+
+```{r, warning=F}
+
+set.seed(1234)
+gam_par <- 1
+delta_weight <- .01
+
+arr_terms_s <- array(dim=c(n_t, b))
+arr_centers_s <- array(dim=c(n_t, b))   
+
+for(i in 1:n_t){
+  
+  list_vals_1 <- functions_LS_ratio_estimation(
+    Y_theta_train[,i], X_g_train, 
+    sigma=hat_sigma, b=b, 
+    sample_cntr = F, 
+    min_center = min_center, 
+    max_center = max_center)
+  
+  hat_beta_mat_1 <- c(
+    solve(list_vals_1$H + hat_lambda*diag(
+      rep(1, b))) %*% list_vals_1$h)
+  
+  hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+  
+  arr_terms_s[i,] <- hat_beta_mat_1
+  
+  arr_centers_s[i,] <- list_vals_1$ci
+  
+}
+
+```
+
+```{r}
+
+r_theta_Y <- K_gaussian(
+  obs_Y, arr_centers_r, 
+  hat_sigma) %*% matrix(
+    arr_terms_r, ncol=1)
+
+s_theta_X <- sapply(1:n_t, function(i){
+  K_gaussian(
+    X_theta[,i], 
+    arr_centers_s[i,], hat_sigma
+    ) %*% arr_terms_s[i,]
+})
+
+r_theta_X <- sapply(
+  1:n_t, function(j){
+    K_gaussian(
+      X_theta[,j], arr_centers_r, hat_sigma
+      ) %*% matrix(arr_terms_r, ncol=1)
+  })
+  
+s_theta_Y <- sapply(
+  1:n_t, function(j){
+    K_gaussian(
+      obs_Y, 
+      arr_centers_s[j,], hat_sigma
+      ) %*% arr_terms_s[j,]})
+
+
+```
+
+#### Relative fit confidence sets
+
+```{r}
+
+delta_weight <- 0.01
+alpha_lev <- 0.05
+trm <- 0.0001
+set.seed(102030)
+
+arr_curve_RUI_MHDE <- array(dim=c(n_t)) 
+
+arr_H_theta_grid <- t(sapply(
+  1:n_t, function(i){
+
+    t1 <- sqrt(
+      s_theta_Y[,i]/r_theta_Y)
+    t1[c(r_theta_Y*dnorm(obs_Y, mu_g, sd_g))<trm] <- 0
+
+
+    t2 <- sqrt(
+      r_theta_X[,i]/s_theta_X[,i])
+    t2[c(s_theta_X[,i]*dnorm(
+      X_theta[,i], mu_g, sd_g))<trm] <- 0
+    
+    2-2*(t1/2+t2[1:length(t1)]/2)
+    
+}))
+
+# Sample splitting for relative fit confidence sets
+ix_D0 <- sample(
+  n_s, (n_s%/%2), replace = F)
+ix_D1 <- (1:n_s)[
+  !(1:n_s %in% ix_D0)]
+
+Y0 <- obs_Y[ix_D0]
+Y1 <- obs_Y[ix_D1]
+
+H1_curve_grid <- t(sapply(
+  1:n_t, function(i){
+
+    t1 <- sqrt(s_theta_Y[ix_D1,i]/r_theta_Y[ix_D1])
+    t1[c(r_theta_Y[ix_D1]*dnorm(Y1, mu_g, sd_g))<trm] <- 0
+    
+    t2 <- sqrt(r_theta_X[ix_D1,i]/s_theta_X[ix_D1,i])
+    t2[c(s_theta_X[ix_D1,i]*dnorm(
+      X_theta[ix_D1,i], mu_g, sd_g))<trm] <- 0
+    
+    2-2*(mean(t1/2)+mean(t2/2))
+}))
+
+idx_theta_min_H_D1 <- which.min(H1_curve_grid)
+
+arr_ix_min_d1 <- idx_theta_min_H_D1
+
+D_0 <- arr_H_theta_grid[,ix_D0]
+
+list_mat_0_RUI_MHDE <- D_0
+
+T_H_i <- (
+  sweep(D_0, 
+        2, 
+        D_0[idx_theta_min_H_D1,], 
+        "-")
+  + delta_weight*array(
+    rnorm(prod(dim(D_0))),
+    dim=dim(D_0))
+  )
+
+T_H_bar <- apply(T_H_i,1,mean)
+
+hat_s2_p_delta <- apply(
+  sweep(T_H_i, 1, T_H_bar, '-')^2,
+  1, mean)
+
+bool_cs <- T_H_bar < qnorm(1-alpha_lev)*sqrt(
+  hat_s2_p_delta/(length(ix_D0)))
+
+
+bool_RUI_MHDE <- bool_cs
+
+arr_curve_RUI_MHDE <- apply(
+  D_0, 1, mean)
+
+# Correctly retrieves the true parameters, except for p, which is expected as it is unidentifiable
+df_CI_RUI_MHDE <- rbind(
+  apply(df_grid[bool_cs,], 
+        2, min),
+  apply(df_grid[bool_cs,],
+        2, max))
+
+```
+
+```{r}
+
+## Exploratory plots
+ix_min_1 <- which.min(arr_curve_RUI_MHDE)
+  
+ix_true <- which.min(
+  apply(sweep(df_grid, 2, true_params, "-")^2, 
+        1, sum))
+
+# arr_curve_RUI_MHDE[ix_min_1]
+# arr_curve_RUI_MHDE[ix_true]
+# 
+# df_grid %>% ggplot(
+#   aes(x=mu1, y=mu2)) +
+#   geom_point(col='gray85', alpha=0.2, size=3) +
+#   geom_point(data=df_grid[bool_cs,], size=3) +
+#   theme_bw() + geom_point(
+#     data=df_grid[ix_true,], col='green',
+#     shape=9, size=2, stroke=.75
+#   ) + geom_point(
+#     data=df_grid[ix_min_1,], col='red',
+#     shape=9, size=2, stroke=.75
+#   ) +
+#   xlab(bquote(mu[1])) +
+#   ylab(bquote(mu[2]))
+# 
+# df_grid %>% ggplot(
+#   aes(x=mu1, y=sd1)) +
+#   geom_point(col='gray85', alpha=0.2, size=3) +
+#   geom_point(data=df_grid[bool_cs,], size=3) +
+#   geom_point(
+#     data=df_grid[ix_true,], col='green',
+#     shape=9, size=2, stroke=.75
+#   ) + geom_point(
+#     data=df_grid[ix_min_1,], col='red',
+#     shape=9, size=2, stroke=.75
+#   ) +
+#   theme_bw() + xlab(bquote(mu[1])) +
+#   ylab(bquote(sigma[1]))
+# 
+# 
+# df_grid %>% ggplot(
+#   aes(x=mu2, y=sd2)) +
+#   geom_point(col='gray85', alpha=0.2, size=3) +
+#   geom_point(data=df_grid[bool_cs,], size=3) +
+#   geom_point(
+#     data=df_grid[ix_true,], col='green',
+#     shape=9, size=2, stroke=.75
+#   ) + geom_point(
+#     data=df_grid[ix_min_1,], col='red',
+#     shape=9, size=2, stroke=.75
+#   ) +
+#   theme_bw() + xlab(bquote(mu[2])) +
+#   ylab(bquote(sigma[2]))
+# 
+# df_grid %>% ggplot(
+#   aes(x=mu1, y=p1)) +
+#   geom_point(col='gray85', alpha=0.2, size=3) +
+#   geom_point(data=df_grid[bool_cs,], size=3) +
+#   geom_point(
+#     data=df_grid[ix_true,], col='green',
+#     shape=9, size=2, stroke=.75
+#   ) + geom_point(
+#     data=df_grid[ix_min_1,], col='red',
+#     shape=9, size=2, stroke=.75
+#   ) +
+#   theme_bw() + xlab(bquote(mu[1])) +
+#   ylab(bquote(p[1]))
+
+```
+
+#### Plot confidence sets for the complex case (mu1=mu2)
+
+```{r}
+
+df_test_grid <- rbind(
+  expand.grid(list(
+    mu1=c(seq(min(df_grid$mu1), 
+              max(df_grid$mu1),
+              length.out=250)),
+    mu2=c(seq(min(df_grid$mu2), 
+              max(df_grid$mu2),
+              length.out=250))))
+  )
+
+df_grid_cs_mu <- unique(
+  df_grid %>%
+    dplyr::select(mu1, mu2)
+)
+
+cs_vals <- unique(
+  df_grid[bool_cs,] %>% 
+   dplyr::select(mu1, mu2))
+
+df_grid_cs_mu$cs <- 1*(do.call(paste0, df_grid_cs_mu) %in% do.call(paste0, cs_vals))
+
+logreg <- glm(cs~(mu1+mu2)^2+poly(mu1+mu2,2), 
+              data=df_grid_cs_mu, family=binomial)
+
+df_test_grid$predict <- (predict(logreg, newdata = df_test_grid,
+        type="response") >= 0.5)*1
+
+
+g1 <- df_test_grid %>% ggplot() +
+  geom_point(
+    aes(x=mu1, y=mu2, 
+        col=as.factor(predict))) +
+  theme_bw() +
+  xlab(bquote(mu[1])) +
+  ylab(bquote(mu[2])) +
+  theme(legend.position = "none") +
+  scale_color_manual(
+    values = c(alpha("white", 0),
+               alpha("royalblue1",
+                     1))
+  ) + geom_point(
+    aes(x=mu1, y=mu2),
+    data=df_grid[ix_true,], 
+    col='indianred1',
+    shape=15, size=6, stroke=1.5
+  ) + geom_point(
+    aes(x=mu1, y=mu2),
+    data=df_grid[ix_min_1,], 
+    col='black',
+    fill='gold1',
+    shape=23, size=4, 
+    stroke=1.25
+  ) + theme(text = element_text(size=14))
+
+g1
+
+df_test_grid <- rbind(
+  expand.grid(list(
+    mu1=c(seq(min(df_grid$mu1), 
+              max(df_grid$mu1),
+              length.out=250)),
+    sd1=c(seq(min(df_grid$sd1), 
+              max(df_grid$sd1),
+              length.out=250))))
+  )
+
+df_grid_cs_mu <- unique(
+  df_grid %>%
+    dplyr::select(mu1, sd1)
+) %>%
+  mutate(mu1=round(mu1,2),
+         sd1=round(sd1,2))
+
+cs_vals <- unique(
+  df_grid[bool_cs,] %>% 
+   dplyr::select(mu1, sd1)) %>%
+  mutate(mu1=round(mu1,2),
+         sd1=round(sd1,2))
+
+df_grid_cs_mu$cs <- 1*(do.call(paste0, df_grid_cs_mu) %in% do.call(
+  paste0, cs_vals))
+
+df_grid_cs_mu %>% ggplot() +
+  geom_point(
+    aes(x=mu1,y=sd1,
+        col=factor(cs))) + theme_bw()
+
+logreg <- glm(
+  cs~poly((mu1+sd1)^2,7) +poly(mu1, 4)+poly(sd1, 4),
+  data=df_grid_cs_mu, family=binomial)
+
+df_test_grid$predict <- (
+  predict(logreg, 
+          newdata = df_test_grid,
+          type="response") >= 0.5)*1
+
+
+g2 <- df_test_grid %>% ggplot() +
+  geom_point(
+    aes(x=mu1, y=sd1, 
+        col=as.factor(predict))) +
+  theme_bw() +
+  xlab(bquote(mu[1])) +
+  ylab(bquote(sigma)) +
+  theme(legend.position = "none") +
+  scale_color_manual(
+    values = c(alpha("white", 0),
+               alpha("royalblue1",
+                     1))
+  ) + geom_point(
+    aes(x=mu1, y=sd1),
+    data=df_grid[ix_true,], 
+    col='indianred1',
+    shape=15, size=6, stroke=1.5
+  ) + geom_point(
+    aes(x=mu1, y=sd1),
+    data=df_grid[ix_min_1,], 
+    col='black',
+    fill='gold1',
+    shape=23, size=4, 
+    stroke=1.25
+  ) + theme(text = element_text(size=14))
+g2
+
+df_test_grid <- rbind(
+  expand.grid(list(
+    mu1=c(seq(min(df_grid$mu1), 
+              max(df_grid$mu1),
+              length.out=250)),
+    p1=c(seq(min(df_grid$p1), 
+              max(df_grid$p1),
+              length.out=250))))
+  )
+
+df_grid_cs_mu <- unique(
+  df_grid %>%
+    dplyr::select(mu1, p1)
+) %>%
+  mutate(mu1=round(mu1,2),
+         p1=round(p1,2))
+
+cs_vals <- unique(
+  df_grid[bool_cs,] %>% 
+   dplyr::select(mu1, p1)) %>%
+  mutate(mu1=round(mu1,2),
+         p1=round(p1,2))
+
+df_grid_cs_mu$cs <- 1*(do.call(paste0, df_grid_cs_mu) %in% do.call(
+  paste0, cs_vals))
+
+df_grid_cs_mu %>% ggplot() +
+  geom_point(
+    aes(x=mu1,y=p1,
+        col=factor(cs))) + theme_bw()
+
+logreg <- glm(
+  cs~(mu1+p1)^2+poly(mu1+p1,2),
+  data=df_grid_cs_mu, family=binomial)
+
+df_test_grid$predict <- (
+  predict(logreg, 
+          newdata = df_test_grid,
+          type="response") >= 0.5)*1
+
+g3 <- df_test_grid %>% ggplot() +
+  geom_point(
+    aes(x=mu1, y=p1, 
+        col=as.factor(predict))) +
+  theme_bw() +
+  xlab(bquote(mu[1])) +
+  ylab(bquote(p[1])) +
+  theme(legend.position = "none") +
+  scale_color_manual(
+    values = c(alpha("white", 0),
+               alpha("royalblue1",
+                     1))
+  ) + geom_point(
+    aes(x=mu1, y=p1),
+    data=df_grid[ix_true,], 
+    col='indianred1',
+    shape=15, size=6, stroke=1.5
+  ) + geom_point(
+    aes(x=mu1, y=p1),
+    data=df_grid[ix_min_1,], 
+    col='black',
+    fill='gold1',
+    shape=23, size=4, 
+    stroke=1.25
+  ) + theme(text = element_text(size=14))
+g3
+
+gridplot <- gridExtra::grid.arrange(
+  g1,g2,g3, nrow=1
+)
+
+```
+
+
+```{r}
+
+#' Comparing histograms for the minimizer of discrepancy-based approach  
+#' with histogram of data from the true distribution
+ix <- 1
+df_grid[which(bool_cs)[ix],]
+hist(X_theta[,which(bool_cs)[ix]], breaks=30, 
+     probability = T, main = "", 
+     xlab="Y", ylim=c(0, 1))
+hist(X_theta[,ix_true], breaks=30, 
+     probability = T, add=T, col=alpha("blue", .25))
+legend('topright', legend=c(bquote(Y[obs]), bquote(Y[theta])), fill=c(alpha("blue", .5),
+                                                                      "gray"))
+
+df_grid[ix_min_1,]
+hist(X_theta[,ix_min_1], breaks=30, 
+     probability = T)
+hist(X_theta[,ix_true], breaks=30, main = "", 
+     xlab="Y", 
+     probability = T, add=T, col=alpha("blue", .25))
+
+```
+
+# Appendix

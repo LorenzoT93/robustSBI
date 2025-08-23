@@ -1,0 +1,1017 @@
+---
+title: "Active learning procedure"
+author: "Lorenzo Tomaselli"
+date: "2025-06-30"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+
+library(tidyverse)
+library(keras)
+library(dplyr)
+library(tidyverse)
+library(tensorflow)
+library(reticulate)
+library(MASS)
+library(abind)
+library(MASS)
+library(betacal)
+library(np)
+library(ggalt)
+library(FNN)
+library(np)
+use_condaenv(
+  "/Users/lorenzotomaselli/miniforge3/envs/tf-2.6")
+
+```
+
+
+```{r}
+
+#' Function to initialize NN from scratch during iterations of the no active 
+#' learning approach
+init_NN <- function(rseed=12312){
+  
+  tensorflow::set_random_seed(rseed)
+  
+  ## Reset NN
+  model_CNN_branch_input_noAL <- layer_input(
+    shape = dim(X_sims_init)[2:3],
+    name = "X"
+  )
+    
+  model_theta_input_noAL <- layer_input(
+    shape = c(2,1),
+    name = "theta"
+  )
+  
+  model_theta_output_noAL <- model_theta_input_noAL %>%
+    layer_dense(units = 64, activation = "relu") %>%
+    layer_dense(units = 64, activation = "relu") %>%
+    layer_dense(units = 64, activation = "relu") %>%
+    layer_dense(units = 64, activation = "relu") %>%
+    layer_dropout(.1) %>%
+    layer_flatten() 
+  
+  # Implement existing methods
+  model_FCN_branch_output_noAL <- model_CNN_branch_input_noAL %>%
+    layer_dense(units = 128,
+                activation = "relu") %>%
+    layer_dense(units = 128,
+                activation = "relu") %>%
+    layer_dense(units = 128,
+                activation = "relu") %>%
+    layer_dense(units = 128,
+                activation = "relu") %>%
+    layer_dropout(.1) %>%
+    layer_flatten() 
+  
+  
+  mod_FCN_conc_output_noAL <- list(
+      model_FCN_branch_output_noAL,
+      model_theta_output_noAL) %>%
+      keras::layer_concatenate(axis = -1) %>%
+    layer_dense(units = 128/2,
+                activation = "relu") %>%
+    layer_dense(units = 128/2,
+                activation = "relu") %>%
+    layer_dropout(.1) %>%
+    layer_dense(units = 1, 
+                activation = "sigmoid")
+  
+  model_FCN_noAL <- keras_model(inputs = list(
+    model_CNN_branch_input_noAL, 
+    model_theta_input_noAL
+    ), 
+    outputs = mod_FCN_conc_output_noAL)
+  
+  reduction_lr = callback_reduce_lr_on_plateau(
+    monitor='val_loss', factor=0.9,
+    patience=nn_patience, min_lr=0.00001, 
+    verbose=1)
+  
+  model_FCN_noAL %>% compile(
+    loss = "binary_crossentropy",
+    optimizer = keras$optimizers$legacy$Adam(
+      learning_rate=0.001
+    ),
+    metrics='accuracy',
+    run_eagerly=T
+  )
+  
+  return(model_FCN_noAL)
+  
+}
+
+```
+
+# Figure 8
+## Generate data  
+
+```{r}
+
+S = matrix(diag(2), nrow=2)
+len_grid <- 50
+nsim <- 10
+alpha_val <- 0.05
+grid_params <- expand.grid(
+  m1=seq(-5, 5, length.out=len_grid), 
+  m2=seq(-5, 5, length.out=len_grid))
+
+set.seed(1234567)
+
+X_theta <- array(
+  dim = c(nrow(grid_params), nsim, ncol(grid_params)))
+Zsims_theta <- mvrnorm(nsim, c(0, 0), S)
+
+for (i in 1:nrow(grid_params)){
+  X_theta[i,,] <- mvrnorm(nsim, unlist(grid_params[i,]), S)
+}
+
+```
+
+```{r}
+
+set.seed(1234567)
+ntheta_init <-10^2
+n_AL <- 20+1
+nn_patience <- 5
+ntheta_AL <- 50
+
+param_mean = c(1, 2)
+X_obs <- mvrnorm(nsim, param_mean, S)
+
+set.seed(1020)
+
+init_sampl_params <- expand.grid(
+  m1=seq(-5, 5, length.out=sqrt(ntheta_init)), 
+  m2=seq(-5, 5, length.out=sqrt(ntheta_init)))
+
+X_sims_init <- array(dim = c(
+  nrow(init_sampl_params), 
+  nsim, ncol(init_sampl_params)))
+
+X_theta_init <- array(dim = c(
+      nrow(init_sampl_params), nsim, 
+      ncol(init_sampl_params)))
+
+for (i in 1:ntheta_init){
+  X_sims_init[i,,] <- mvrnorm(nsim, unlist(init_sampl_params[i,]), S)
+  X_theta_init[i,,] <- mvrnorm(nsim, unlist(init_sampl_params[i,]), S)
+}
+
+```
+
+
+## Active learning approach
+### Initialize NN
+
+```{r}
+
+tensorflow::set_random_seed(12312)
+
+## Reset NN
+model_CNN_branch_input_estpv <- layer_input(
+  shape = dim(X_sims_init)[2:3],
+  name = "X"
+)
+  
+model_theta_input_estpv <- layer_input(
+  shape = c(2,1),
+  name = "theta"
+)
+
+model_theta_output_estpv <- model_theta_input_estpv %>%
+  layer_dense(units = 64, activation = "relu") %>%
+  layer_dense(units = 64, activation = "relu") %>%
+  layer_dense(units = 64, activation = "relu") %>%
+  layer_dense(units = 64, activation = "relu") %>%
+  layer_dropout(.1) %>%
+  layer_flatten() 
+
+# Implement existing methods
+model_FCN_branch_output_estpv <- model_CNN_branch_input_estpv %>%
+  layer_dense(units = 128,
+              activation = "relu") %>%
+  layer_dense(units = 128,
+              activation = "relu") %>%
+  layer_dense(units = 128,
+              activation = "relu") %>%
+  layer_dense(units = 128,
+              activation = "relu") %>%
+  layer_dropout(.1) %>%
+  layer_flatten() 
+
+
+mod_FCN_conc_output_estpv <- list(
+    model_FCN_branch_output_estpv,
+    model_theta_output_estpv) %>%
+    keras::layer_concatenate(axis = -1) %>%
+  layer_dense(units = 128/2,
+              activation = "relu") %>%
+  layer_dense(units = 128/2,
+              activation = "relu") %>%
+  layer_dropout(.1) %>%
+  layer_dense(units = 1, 
+                activation = "sigmoid")
+
+model_FCN_concat_estpv <- keras_model(inputs = list(
+  model_CNN_branch_input_estpv, 
+  model_theta_input_estpv
+  ), 
+  outputs = mod_FCN_conc_output_estpv)
+
+reduction_lr = callback_reduce_lr_on_plateau(
+  monitor='val_loss', factor=0.9,
+  patience=nn_patience, min_lr=0.00001, 
+  verbose=1)
+
+model_FCN_concat_estpv %>% compile(
+  loss = "binary_crossentropy",
+  optimizer = keras$optimizers$legacy$Adam(
+    learning_rate=0.001
+  ),
+  metrics='accuracy',
+  run_eagerly=T
+)
+
+```
+
+### Figure 12 (uncomment below)
+```{r}
+
+# plot(model_FCN_concat_estpv,  rankdir="LR",
+#      show_shapes=T, show_layer_names=F, dpi=200)
+# plot(model_FCN_concat_estpv,
+#      show_shapes=T, show_layer_names=F, dpi=200)
+
+```
+
+### Procedure
+
+```{r}
+
+library(FNN)
+
+set.seed(123)
+
+df_sampled_points_estpv <- init_sampl_params %>%
+  mutate(step = 0)
+df_cs_AL_estpv <- data.frame()
+arr_times_estpv <- array(dim = n_AL)
+strt <- Sys.time()
+ninit_guided <- 5
+
+nthetaAL_iters <- c(rep(50, ninit_guided), 
+                    rep(25, 5), 
+                    rep(25, n_AL-(ninit_guided+5)))
+  
+step_i <- 1
+
+while(step_i <= n_AL){
+  print("Step:")
+  print(step_i)
+  
+  nthetaAL_iter <- nthetaAL_iters[step_i]
+  if(step_i==1){
+    X_AL <- X_sims_init
+    sampl_params <- init_sampl_params
+    theta_AL <- as.matrix(sampl_params,
+                          ncol=ncol(sampl_params))
+    
+    X_theta_test <- X_theta_init
+    
+  }else{
+    
+    sampl_params <- df_sampled_points_estpv %>% 
+      filter(step <= (step_i-1)) %>% 
+      dplyr::select(-step)
+      
+    Zsims <- mvrnorm(nsim, c(0, 0), S)
+    
+    X_sims <- array(dim = c(
+      nrow(sampl_params), nsim, ncol(sampl_params)))
+    X_theta_test <- array(dim = c(
+      nrow(sampl_params), nsim, ncol(sampl_params)))
+    
+    for (i in 1:nrow(sampl_params)){
+      X_sims[i,,] <- mvrnorm(
+        nsim, unlist(sampl_params[i,]), S)
+      X_theta_test[i,,] <- mvrnorm(
+        nsim, unlist(sampl_params[i,]), S)
+    }
+    
+    X_AL <- X_sims
+    
+    theta_AL <- sampl_params
+  }
+  
+  ## Prepare training data
+  sample_ix <- sample(1:(2*nrow(theta_AL)))
+  X_tr <- abind(X_AL, X_AL[sample(1:dim(X_AL)[1]),,],
+                along=1)[sample_ix,,]
+  theta_v <- as.matrix(
+    theta_AL[rep(1:nrow(theta_AL), 2),])[sample_ix,]
+  
+  y_vec <- rep(c(1,0), each=nrow(theta_AL))[sample_ix]
+  
+  ## Fit neural network
+  if(step_i <= ninit_guided){
+    n_epochs <- 20
+    model_FCN_concat_estpv$optimizer$learning_rate <- 0.001
+  }else if(step_i == (ninit_guided+1)){
+    n_epochs <- 10
+    model_FCN_concat_estpv$optimizer$learning_rate <- 0.001
+  }else{
+    n_epochs <- 10
+  }
+  
+  batchsize <- floor(nrow(X_tr)/10)
+  
+  NN_1D_data <- list(
+    "X"= X_tr,
+    "theta"= theta_v
+  )
+  
+  model_concat_fit <- model_FCN_concat_estpv %>% 
+    fit(
+      x=NN_1D_data,
+      y=y_vec,
+      validation_split = 0.5, 
+      epochs = n_epochs, 
+      batch_size = batchsize,
+      callbacks = list(reduction_lr),
+      shuffle = F)
+  
+  ## Calibrate probs
+  p_train <- unlist(predict( 
+    model_FCN_concat_estpv, 
+    list(X_tr, theta_v),
+    batchsize=batchsize))
+
+  p_train_modif <- pmax(
+    pmin(p_train, 1 - 1e-10), 1e-10) 
+
+  beta_model <- beta_calibration(
+    p_train_modif, y_vec, 'ab')
+  
+  ## Predict probabilities
+  df_smpl_pnts <- df_sampled_points_estpv %>%
+    dplyr::select(-step)
+  
+  X_obs_smpl_points <- aperm(
+    replicate(nrow(df_smpl_pnts), X_obs), 
+    c(3,1,2))
+
+  p_hat_obs <- unlist(predict(
+    model_FCN_concat_estpv, 
+    list(X_obs_smpl_points, as.matrix(df_smpl_pnts)), 
+    batchsize=5*batchsize))
+  
+  p_hat_test <- unlist(predict(
+    model_FCN_concat_estpv, 
+    list(X_theta_test,#X_AL, 
+         as.matrix(df_smpl_pnts)), 
+    batchsize=5*batchsize))
+  
+  ## Build 
+  df_loglik_sampled <- df_smpl_pnts %>% 
+    mutate(
+      p_theta = p_hat_test,
+      p_obs = p_hat_obs,
+      cal_ptheta= beta_predict(p_theta, beta_model), 
+      cal_p_obs= beta_predict(p_obs, beta_model), 
+      l_theta = log(cal_ptheta)-log(1-cal_ptheta),
+      l_obs = log(cal_p_obs)-log(1-cal_p_obs), 
+      I_diff = 1*(l_theta < l_obs)) 
+  
+  
+  if (((sum(df_loglik_sampled$I_diff == 1) < 5) 
+       | 
+       (step_i <= ninit_guided)
+       )
+      ){
+    print("Guided")
+    
+    df_loglik_sampled <- df_loglik_sampled %>% 
+      mutate(
+        d1 = (m1 - m1[which.max(l_obs)]), 
+        d2 = (m2 - m2[which.max(l_obs)]),
+        d1_sqrd = d1^2, 
+        d2_sqrd = d2^2, 
+        d1d2_term = 2*d1*d2,
+        T_v = -2*(l_obs - max(l_obs))) 
+    
+    lm_reg_V <- lm(T_v~d1_sqrd+d2_sqrd+d1d2_term-1, 
+                   df_loglik_sampled)  
+    
+    vec_v <- sqrt(coef(lm_reg_V)[1:2])
+    V <- 1 - diag(2)
+    V[V == 1] <- coef(lm_reg_V)[3]
+    diag(V) <- coef(lm_reg_V)[1:2]
+    
+    mat_sampled_guided <- as.matrix(
+      df_loglik_sampled %>% dplyr::select(d1, d2))
+    
+    Q_theta <- diag(
+      mat_sampled_guided %*% V %*%
+        t(mat_sampled_guided))
+    
+    df_loglik_sampled <- df_loglik_sampled %>%
+      mutate(Q=Q_theta, 
+             pval_guide = 1-pchisq(Q, df=2), 
+             pval_weights=pval_guide
+    )
+    
+    weights_AL <- ifelse(
+      df_loglik_sampled$pval_weights > 0, 
+      df_loglik_sampled$pval_weights, 0)
+    
+    df_mins_max <- df_loglik_sampled[
+      which(weights_AL > alpha_val),] %>%
+      summarize(
+        min1 = min(m1), min2=min(m2), 
+        max1=max(m1), max2=max(m2))
+    #   
+    df_sampled_step <- data.frame(
+      m1=runif(nthetaAL_iter, df_mins_max$min1,
+               df_mins_max$max1),
+      m2=runif(nthetaAL_iter, df_mins_max$min2,
+               df_mins_max$max2))
+     
+  }else{
+    
+    fc_bw = 1
+    
+    bw <- npregbw(
+      I_diff ~ m1 + m2,
+      data = df_loglik_sampled)
+  
+    mod_kreg <- npreg(
+      I_diff ~ m1+m2,
+      data = df_loglik_sampled,
+      bws=fc_bw*bw$bw)
+    
+    pval_hat <- predict(
+      mod_kreg, newdata=df_loglik_sampled)
+    
+    df_loglik_sampled$resids_2 <- (
+      df_loglik_sampled$I_diff - pval_hat)^2
+      
+    mod_kreg_serr <- npreg(
+        resids_2 ~ m1+m2, 
+        data = df_loglik_sampled, 
+        bws=fc_bw*bw$bw)  
+    
+    sigma_pval <- sqrt(predict(
+      mod_kreg_serr, newdata=df_loglik_sampled))
+      
+    weights_AL <- pnorm(
+      -abs(pval_hat-alpha_val)/sigma_pval)
+    
+    ord_max <- sample(
+        1:nrow(df_loglik_sampled), 
+        nthetaAL_iter,
+        prob = weights_AL, replace = T)
+    
+    mx_pts_theta <- df_loglik_sampled[
+      ord_max, c("m1", "m2")]
+    
+    vdist_nn <- array(dim = nthetaAL_iter)
+    
+    for(ik in 1:nthetaAL_iter){
+      nn_result <- get.knnx(
+        df_loglik_sampled %>% 
+          dplyr::select(m1, m2) %>%
+          filter(!row_number() == ord_max[ik]), 
+        mx_pts_theta[ik,], 1)
+      vdist_nn[ik] <- nn_result$nn.dist
+    }
+    
+    mx_pts_theta$minU1 <- mx_pts_theta$m1 - vdist_nn
+    mx_pts_theta$maxU1 <- mx_pts_theta$m1 + vdist_nn
+    mx_pts_theta$minU2 <- mx_pts_theta$m2 - vdist_nn
+    mx_pts_theta$maxU2 <- mx_pts_theta$m2 + vdist_nn
+    
+    df_sampled_step <- data.frame(
+      t(sapply(1:nrow(mx_pts_theta), function(is){
+      c(m1=runif(1, mx_pts_theta$minU1[is],
+                 mx_pts_theta$maxU1[is]), 
+        m2=runif(1, mx_pts_theta$minU2[is],
+                 mx_pts_theta$maxU2[is]))})))
+  }
+  
+  df_sampled_points_estpv <- rbind(
+    df_sampled_points_estpv, 
+    df_sampled_step %>% mutate(
+      step = step_i)   
+  )
+  
+  df_cs_AL_estpv <- rbind(
+    df_cs_AL_estpv, 
+    df_loglik_sampled %>% 
+      dplyr::select(m1, m2, l_obs, I_diff) %>%
+      mutate(step=(step_i-1))
+    )
+  
+  endt <- Sys.time()
+  arr_times_estpv[step_i] <- endt - strt
+  
+  step_i <- step_i + 1
+  
+}
+
+endt <- Sys.time()
+time_estpv <- endt - strt
+print(time_estpv)
+
+```
+
+### Plots
+
+```{r}
+
+loglik_function = function(X, par_vec){
+  diff_par <- sweep(X, 2, par_vec, "-")
+  loglik <- (
+    - sum(diag(diff_par %*% solve(S) %*% t(diff_par)))/2
+    - nrow(X)*ncol(X)/2*log(2*pi) -nrow(X)*log(det(S))/2)
+  return(loglik)
+}
+
+act_true_gridparam <- array(dim=nrow(grid_params))
+
+for(i in 1:nrow(grid_params)){
+  act_true_gridparam[i] <- loglik_function(
+    X_obs, unlist(grid_params[i,]))
+}
+
+df_true_likelihood <- grid_params %>% mutate(
+  true_loglik = act_true_gridparam, 
+  cs_true = (
+    true_loglik >= (max(true_loglik) 
+                    - qchisq(1-alpha_val, df=2)/2))
+  )
+
+g_sampled <- df_sampled_points_estpv %>% ggplot() +
+  geom_point(aes(x=m1, y=m2)) +
+  geom_point(aes(x=param_mean[1],
+                 y=param_mean[2]), col='orangered1', size=2) +
+  facet_wrap(.~step, nrow = 3) + xlim(-5, 5) + ylim(-5, 5) +
+  theme_bw()  +
+  theme(
+    strip.background = element_rect(
+      color="black", fill="whitesmoke", size=.5,
+      linetype="solid")) +
+  xlab(bquote(mu[1])) + ylab(bquote(mu[2]))
+
+g_sampled
+
+g_cs <- df_cs_AL_estpv %>% filter(I_diff==1, step %% 2 == 0) %>% 
+  ggplot() +
+  geom_point(aes(x=m1, y=m2), col='royalblue1', size=1) +
+  geom_encircle(data= df_true_likelihood[
+    df_true_likelihood$cs_true,],
+                aes(x=m1, y=m2), col='orangered1', size=2) +
+  facet_wrap(.~step, nrow = 3) +
+  theme_bw() + 
+  xlab(bquote(mu[1])) + ylab(bquote(mu[2])) +
+  theme(
+    strip.background = element_rect(
+      color="black", fill="whitesmoke", size=.5,
+      linetype="solid")) +
+  xlim(c(-5, 5)) + ylim(c(-5, 5)) 
+  
+g_cs
+
+g_cs <- df_cs_AL_estpv %>% filter(I_diff==1, step %% 2 == 1) %>% 
+  ggplot() +
+  geom_point(aes(x=m1, y=m2), col='royalblue1', size=1) +
+  geom_encircle(data= df_true_likelihood[
+    df_true_likelihood$cs_true,],
+                aes(x=m1, y=m2), col='orangered1', size=2) +
+  facet_wrap(.~step, nrow = 3) +
+  theme_bw() + 
+  xlab(bquote(mu[1])) + ylab(bquote(mu[2])) +
+  theme(
+    strip.background = element_rect(
+      color="black", fill="whitesmoke", size=.5,
+      linetype="solid")) +
+  xlim(c(-5, 5)) + ylim(c(-5, 5)) 
+  
+g_cs
+
+g_cs <- df_cs_AL_estpv %>% filter(I_diff==1, step %% 2 == 0) %>% 
+  ggplot() +
+  geom_encircle(aes(x=m1, y=m2), col='royalblue', size=2, expand=0.02) +
+  geom_encircle(data= df_true_likelihood[
+    df_true_likelihood$cs_true,],
+                aes(x=m1, y=m2), col='orangered1', size=2) +
+  facet_wrap(.~step, nrow = 3) +
+  theme_bw() + 
+  xlab(bquote(mu[1])) + ylab(bquote(mu[2])) +
+  theme(
+    strip.background = element_rect(
+      color="black", fill="whitesmoke", size=.5,
+      linetype="solid")) +
+  xlim(c(-5, 5)) + ylim(c(-5, 5)) 
+  
+g_cs
+
+g_cs <- df_cs_AL_estpv %>% filter(I_diff==1) %>% 
+  ggplot() +
+  geom_encircle(aes(x=m1, y=m2), col='royalblue', size=2, expand=0.00, s_shape=2) +
+  geom_encircle(data= df_true_likelihood[
+    df_true_likelihood$cs_true,],
+                aes(x=m1, y=m2), col='orangered1', size=2) +
+  facet_wrap(.~step, nrow = 3) +
+  theme_bw() + 
+  xlab(bquote(mu[1])) + ylab(bquote(mu[2])) +
+  theme(
+    strip.background = element_rect(
+      color="black", fill="whitesmoke", size=.5,
+      linetype="solid")) +
+  xlim(c(-5, 5)) + ylim(c(-5, 5)) 
+  
+g_cs
+
+g_cs <- df_cs_AL_estpv %>% filter(I_diff==1) %>% 
+  ggplot() +
+  geom_encircle(aes(x=m1, y=m2), col='green2', size=2) +
+  geom_encircle(data= df_true_likelihood[
+    df_true_likelihood$cs_true,],
+                aes(x=m1, y=m2), col='orangered1', size=2) +
+  facet_wrap(.~step, nrow = 3) +
+  theme_bw() + 
+  xlab(bquote(mu[1])) + ylab(bquote(mu[2])) +
+  theme(
+    strip.background = element_rect(
+      color="black", fill="whitesmoke", size=.5,
+      linetype="solid")) +
+  xlim(c(-5, 5)) + ylim(c(-5, 5)) 
+  
+g_cs
+
+g_cs <- df_cs_AL_estpv %>% filter(I_diff==1) %>% 
+  ggplot() +
+  geom_point(aes(x=m1, y=m2), col='royalblue1', size=1) +
+  geom_encircle(data= df_true_likelihood[
+    df_true_likelihood$cs_true,],
+                aes(x=m1, y=m2), col='orangered1', size=2) +
+  facet_wrap(.~step, nrow = 3) +
+  theme_bw() + 
+  xlab(bquote(mu[1])) + ylab(bquote(mu[2])) +
+  theme(
+    strip.background = element_rect(
+      color="black", fill="whitesmoke", size=.5,
+      linetype="solid")) +
+  xlim(c(-5, 5)) + ylim(c(-5, 5)) 
+  
+g_cs
+
+```
+
+## No active learning
+### Initialize NN
+
+```{r}
+
+model_FCN_concat_noAL <- init_NN()
+
+```
+
+### Procedure
+
+```{r}
+
+set.seed(123)
+df_sampled_points_noAL <- data.frame()
+
+df_cs_AL_noAL <- data.frame()
+arr_times_noAL <- array(dim = n_AL)
+strt <- Sys.time()
+ninit_guided <- 5
+
+nthetaAL_iters <- c(rep(50, ninit_guided), 
+                    rep(25, 5), 
+                    rep(25, n_AL-(ninit_guided+5)))
+  
+step_i <- 1
+
+while(step_i <= n_AL){
+  print("Step:")
+  print(step_i)
+  
+  nthetaAL_iter <- nthetaAL_iters[step_i]
+  
+  if(step_i==1){
+    ntot_pts <- nrow(init_sampl_params)
+    
+    X_AL <- X_sims_init
+    sampl_params <- init_sampl_params
+    theta_AL <- as.matrix(sampl_params,
+                          ncol=ncol(sampl_params))
+    
+    X_theta_test <- X_theta_init
+    
+  }else{
+    
+    ntot_pts <- ntot_pts + nthetaAL_iter
+    
+    sampl_params <-  expand.grid(
+      m1 = seq(-5, 5, length.out= ceiling(sqrt(ntot_pts))),
+      m2 = seq(-5, 5, length.out= floor(sqrt(ntot_pts)))
+      )
+    
+    Zsims <- mvrnorm(nsim, c(0, 0), S)
+    
+    X_sims <- array(dim = c(
+      nrow(sampl_params), nsim, ncol(sampl_params)))
+    X_theta_test <- array(dim = c(
+      nrow(sampl_params), nsim, ncol(sampl_params)))
+    
+    for (i in 1:nrow(sampl_params)){
+      X_sims[i,,] <- mvrnorm(
+        nsim, unlist(sampl_params[i,]), S)
+      X_theta_test[i,,] <- mvrnorm(
+        nsim, unlist(sampl_params[i,]), S)
+    }
+    
+    X_AL <- X_sims
+    
+    theta_AL <- sampl_params
+  }
+  
+  ## Prepare training data
+  sample_ix <- sample(1:(2*nrow(theta_AL)))
+  X_tr <- abind(X_AL, X_AL[sample(1:dim(X_AL)[1]),,],
+                along=1)[sample_ix,,]
+  theta_v <- as.matrix(
+    theta_AL[rep(1:nrow(theta_AL), 2),])[sample_ix,]
+  
+  y_vec <- rep(c(1,0), each=nrow(theta_AL))[sample_ix]
+  
+  ## Fit neural network
+  if(step_i <= ninit_guided){
+    n_epochs <- 20
+    model_FCN_concat_noAL$optimizer$learning_rate <- 0.001
+  }else{
+    n_epochs <- 20
+    model_FCN_concat_noAL$optimizer$learning_rate <- 0.001
+    }
+  
+  batchsize <- floor(nrow(X_tr)/10)
+  
+  NN_1D_data <- list(
+    "X"= X_tr,
+    "theta"= theta_v
+  )
+  
+  model_concat_fit <- model_FCN_concat_noAL %>% 
+    fit(
+      x=NN_1D_data,
+      y=y_vec,
+      validation_split = 0.5, 
+      epochs = n_epochs,
+      batch_size = batchsize,
+      callbacks = list(reduction_lr),
+      shuffle = F)
+  
+  ## Calibrate probs
+  p_train <- unlist(predict( 
+    model_FCN_concat_noAL, 
+    list(X_tr, theta_v),
+    batchsize=batchsize))
+
+  p_train_modif <- pmax(
+    pmin(p_train, 1 - 1e-10), 1e-10) 
+
+  beta_model <- beta_calibration(
+    p_train_modif, y_vec, 'ab')
+  
+  ## Predict probabilities
+  df_smpl_pnts <- sampl_params
+  
+  X_obs_smpl_points <- aperm(
+    replicate(nrow(df_smpl_pnts), X_obs), 
+    c(3,1,2))
+
+  p_hat_obs <- unlist(predict(
+    model_FCN_concat_noAL, 
+    list(X_obs_smpl_points, as.matrix(df_smpl_pnts)), 
+    batchsize=5*batchsize))
+  
+  p_hat_test <- unlist(predict(
+    model_FCN_concat_noAL, 
+    list(X_theta_test,#X_AL, 
+         as.matrix(df_smpl_pnts)), 
+    batchsize=5*batchsize))
+  
+  # Reset NN
+  model_FCN_concat_noAL <- init_NN()
+  
+  ## Build 
+  df_loglik_sampled <- df_smpl_pnts %>% 
+    mutate(
+      p_theta = p_hat_test,
+      p_obs = p_hat_obs,
+      cal_ptheta= beta_predict(p_theta, beta_model), 
+      cal_p_obs= beta_predict(p_obs, beta_model), 
+      l_theta = log(cal_ptheta)-log(1-cal_ptheta),
+      l_obs = log(cal_p_obs)-log(1-cal_p_obs), 
+      I_diff = 1*(l_theta < l_obs)) 
+  
+  df_sampled_points_noAL <- rbind(
+    df_sampled_points_noAL, 
+    sampl_params %>% mutate(
+      step = step_i-1)   
+  )
+  
+  df_cs_AL_noAL <- rbind(
+    df_cs_AL_noAL, 
+    df_loglik_sampled %>% 
+      dplyr::select(m1, m2, l_obs, I_diff) %>%
+      mutate(step=(step_i-1))
+    )
+  
+  endt <- Sys.time()
+  arr_times_noAL[step_i] <- endt - strt
+  
+  step_i <- step_i + 1
+  
+}
+
+endt <- Sys.time()
+time_noAL <- endt - strt
+print(time_noAL)
+
+```
+
+### Plots of results
+
+```{r}
+
+loglik_function = function(X, par_vec){
+  diff_par <- sweep(X, 2, par_vec, "-")
+  loglik <- (
+    - sum(diag(diff_par %*% solve(S) %*% t(diff_par)))/2
+    - nrow(X)*ncol(X)/2*log(2*pi) -nrow(X)*log(det(S))/2)
+  return(loglik)
+}
+
+act_true_gridparam <- array(dim=nrow(grid_params))
+
+for(i in 1:nrow(grid_params)){
+  act_true_gridparam[i] <- loglik_function(
+    X_obs, unlist(grid_params[i,]))
+}
+
+df_true_likelihood <- grid_params %>% mutate(
+  true_loglik = act_true_gridparam, 
+  cs_true = (
+    true_loglik >= (max(true_loglik) 
+                    - qchisq(1-alpha_val, df=2)/2)))
+
+g_sampled <- df_sampled_points_noAL %>% ggplot() +
+  geom_point(aes(x=m1, y=m2),size=.05) +
+  geom_point(aes(x=param_mean[1],
+                 y=param_mean[2]), col='orangered1', size=2) +
+  facet_wrap(.~step, nrow = 3) + xlim(-5, 5) + ylim(-5, 5) +
+  theme_bw()  +
+  theme(
+    strip.background = element_rect(
+      color="black", fill="whitesmoke", size=.5,
+      linetype="solid")) +
+  xlab(bquote(mu[1])) + ylab(bquote(mu[2]))
+
+g_sampled
+
+g_cs <- df_cs_AL_noAL %>% filter(I_diff==1)%>%
+  ggplot() +
+  geom_point(aes(x=m1, y=m2), col='royalblue1', size=1) +
+  geom_encircle(data= df_true_likelihood[
+    df_true_likelihood$cs_true,],
+                aes(x=m1, y=m2), col='orangered1', size=2) +
+  facet_wrap(.~step, nrow = 3) +
+  theme_bw() + 
+  xlab(bquote(mu[1])) + ylab(bquote(mu[2])) +
+  theme(
+    strip.background = element_rect(
+      color="black", fill="whitesmoke", size=.5,
+      linetype="solid")) +
+  xlim(c(-5, 5)) + ylim(c(-5, 5)) 
+  
+g_cs
+
+g_cs <- df_cs_AL_noAL %>% filter(I_diff==1)%>%
+  ggplot() +
+  geom_encircle(aes(x=m1, y=m2), col='royalblue', size=2, expand=0.0, s_shape=2) +
+  geom_point(aes(x=param_mean[1],
+                 y=param_mean[2]), col='orangered1', size=2) +
+  geom_encircle(data= df_true_likelihood[
+    df_true_likelihood$cs_true,],
+                aes(x=m1, y=m2), col='orangered1', size=2) +
+  facet_wrap(.~step, nrow = 3) +
+  theme_bw() + 
+  xlab(bquote(mu[1])) + ylab(bquote(mu[2])) +
+  theme(
+    strip.background = element_rect(
+      color="black", fill="whitesmoke", size=.5,
+      linetype="solid")) +
+  xlim(c(-5, 5)) + ylim(c(-5, 5)) 
+  
+g_cs
+
+```
+
+## Final figure
+
+```{r}
+
+loglik_function = function(X, par_vec){
+  diff_par <- sweep(X, 2, par_vec, "-")
+  loglik <- (
+    - sum(diag(diff_par %*% solve(S) %*% t(diff_par)))/2
+    - nrow(X)*ncol(X)/2*log(2*pi) -nrow(X)*log(det(S))/2)
+  return(loglik)
+}
+
+act_true_gridparam <- array(dim=nrow(grid_params))
+
+for(i in 1:nrow(grid_params)){
+  act_true_gridparam[i] <- loglik_function(
+    X_obs, unlist(grid_params[i,]))
+}
+
+df_true_likelihood <- grid_params %>% mutate(
+  true_loglik = act_true_gridparam, 
+  cs_true = (
+    true_loglik >= (max(true_loglik) 
+                    - qchisq(1-alpha_val, df=2)/2)))
+
+```
+
+
+```{r}
+
+df_cs_plots <- rbind(
+  df_cs_AL_estpv %>% mutate(approach="nonpar. reg. AL"),
+  df_cs_AL_noAL %>% mutate(approach="no AL")) 
+  
+vc_steps <- c(3, 7, 11, 15, 19)
+npnts_iter <- c(
+  nrow(X_sims_init), 
+  sapply(1:length(nthetaAL_iters), function(i){
+    nthetaAL_iters[i]}))
+
+npnts_cumul <- cumsum(npnts_iter) 
+
+npnts_cumul_sel <- npnts_cumul[vc_steps]
+
+pars_labs <- c(bquote(N ==.(npnts_cumul_sel[1])),
+               npnts_cumul_sel[2:length(npnts_cumul_sel)])
+
+g_cs <- df_cs_plots %>% filter(I_diff==1, step %in% vc_steps) %>%#2 == 1) %>% 
+  ggplot() +
+  geom_point(data=df_sampled_points_estpv %>% filter(
+    step %in% vc_steps), aes(x=m1, y=m2),col="gray65", 
+    pch=3, size=1.5, stroke=1) +
+  geom_encircle(aes(x=m1, y=m2, col=approach), size=2.5, expand=0, s_shape=2) +
+  geom_encircle(data= df_true_likelihood[
+    df_true_likelihood$cs_true,],
+                aes(x=m1, y=m2, colour='true') , size=2.5) +
+  geom_point(aes(x=param_mean[1], y=param_mean[2]), size=2.5, col=  'orangered1') +
+  facet_wrap(.~step, nrow=1, labeller = label_bquote(cols=.(pars_labs))) +
+  theme_bw() + 
+  xlab(bquote(mu[1])) + ylab(bquote(mu[2])) +
+  theme(
+    strip.background = element_rect(
+      color="black", fill="whitesmoke", size=.5,
+      linetype="solid"), 
+    legend.position = "top", 
+    legend.key = element_rect(fill = NA, colour = NA),
+    legend.key.width = unit(.75, "cm"),
+    # legend.key.height = unit(1, "cm"),
+    legend.background = element_blank(), 
+    legend.title = element_blank(),
+    text = element_text(size=14)
+    ) +
+  xlim(c(-1, 3)) + ylim(c(0.5, 3.5))+
+  guides(color = guide_legend(override.aes = list(linewidth = 1.1)))+
+  scale_color_manual(
+    labels = c("no AL", "AL", "true"),
+    values = c(alpha("goldenrod1", 1),
+               alpha("royalblue4", 1),
+               'orangered1'
+               )) 
+
+g_cs
+
+```
+
+# .

@@ -1,0 +1,614 @@
+---
+title: "Goodness of Fit test"
+author: "Lorenzo Tomaselli"
+date: "2025-04-26"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+
+library(parallel)
+library(np)
+library(tidyverse)
+library(gridExtra)
+library(scales)
+
+```
+
+```{r}
+
+## Define empirical quantile function for hellinger-discrepancy estimation
+emp_quantile <- function(vec_samples, n_probs=100, sorted=F){
+  vec_q <- (1:n_probs)/n_probs
+  x <- vec_samples
+  ns <- length(x)
+  
+  if(!sorted){
+    x <- sort(vec_samples)
+  }
+  vec_px <- (1:ns)/ns
+  emp_xq <- 1:n_probs
+  
+  for(i in 1:n_probs){
+  
+    if(vec_q[i] <= vec_px[1]){
+      emp_xq[i] <- x[1] 
+    }else if(vec_q[i] >= vec_px[ns]){
+      emp_xq[i] <- x[ns]
+    }else if(floor(vec_q[i]*ns) == ceiling(vec_q[i]*ns)){
+      emp_xq[i] <- x[vec_q[i]*ns]
+    }else{
+      
+      ixp <- floor(vec_q[i]*ns)
+      
+      emp_xq[i] <- (
+        x[ixp] 
+        + (vec_q[i]-vec_px[ixp])/(vec_px[ixp+1]-vec_px[ixp])*(
+          x[ixp+1]-x[ixp]))
+    }
+    
+  }
+  
+  return(emp_xq)
+  
+}
+
+# Function for polynomial transformation
+poly_raw <- function(x, pow, init_pow=3){
+  poly(x, pow, raw=T)[,init_pow:pow]
+}
+
+```
+
+# 1D distribution - Generate samples
+
+```{r}
+
+set.seed(10101)
+n1 <- 500
+n2 <- 500
+n3 <- 1000000
+knn_param <- 15
+poly_deg <- 3
+true_mu <- 5
+true_sigma <- 1
+df_t = 3
+alpha_val <- 0.05
+
+nrep <- 50
+vec_mus <- vec_mus_test <- seq(-10, 20, length.out=101)
+
+# Simulate data from the model
+mat_Ytheta_2 <- sapply(
+  vec_mus, function(i){
+    rnorm(n3, i, true_sigma)
+  }
+)
+
+set.seed(12)
+
+list_Ytheta <- lapply(1:nrep, function(j){
+  sapply(
+    vec_mus, function(i){
+      rnorm(n2, i, true_sigma)
+    }
+  )
+})
+
+# Simulate observed data
+## Normal dist
+set.seed(123)
+
+mat_obs_Y_norm <- t(sapply(1:nrep, function(i){
+  rnorm(n1, true_mu, true_sigma)}))
+ 
+## Exponential tilted normal
+set.seed(1234)
+
+vec_theta <- vec_theta_L2 <- vec_theta_H <- seq(
+  1, 8, by=.05)
+
+init_pow <- 3
+pow_tilt <- 4
+
+n_t <- length(vec_theta)
+n_t_L2 <- length(vec_theta_L2)
+n_t_H <- length(vec_theta_L2)
+
+idx_vec_theta_L2 <- (
+  round(vec_theta,2) %in% round(vec_theta_L2,2))
+idx_vec_theta_H <- (
+  round(vec_theta,2) %in% round(vec_theta_H,2))
+
+m_s <- 30000
+m_c_s <- 100000*4
+
+sgma <- true_sigma
+
+true_theta <- true_mu
+
+beta_vec <- true_beta <- c(.075, -.0075)
+  
+Z0 <- matrix(rnorm(n1*nrep), nrow = nrep)
+X0 <- Z0*sgma + true_theta  
+#' We need reference distribution sd to be quite large, 
+#' so that p_theta/p or p/p_theta does not explode. 
+
+w_obs <- t(sapply(1:nrep, function(r){
+  exp(poly_raw(X0[r,], 
+           init_pow = init_pow,
+           pow=pow_tilt) %*% beta_vec)
+}))
+    
+mat_obs_Y_exp_tilt <-  t(
+  sapply(1:nrep, function(r){
+    sample(
+      X0[r,], n1, replace = T, 
+      prob = w_obs[r,]/sum(w_obs[r,]))
+    }))
+
+## t-distribution
+set.seed(12345)
+
+mat_Y_obs_t <- t(sapply(1:nrep, function(i){
+  rt(n1, df = df_t) + true_mu
+}))
+
+```
+
+## Wasserstein distance
+### Compute the inverse CDF (for hellinger discrepancy estimation)
+
+```{r}
+
+set.seed(1230)
+
+numberOfCores <- detectCores()
+vec_mus_test <- vec_mus[seq(1,length(vec_mus), 1)]
+n_qntls <- 500
+dgr <- 2 
+                     
+arr_pval_norm <- array(dim=c(nrep, length(vec_mus_test)))
+
+arr_pval_exptilt <- array(
+  dim=c(nrep, length(vec_mus_test)))
+
+arr_pval_t <- array(
+  dim=c(nrep, length(vec_mus_test)))
+
+arr_Ith_true <- array(dim=c(nrep, length(vec_mus_test)))
+
+arr_Ith_exptilt <- array(
+  dim=c(nrep, length(vec_mus_test)))
+
+arr_Ith_t <- array(
+  dim=c(nrep, length(vec_mus_test)))
+
+F_theta_inv <- apply(mat_Ytheta_2, 2, emp_quantile, n_probs=500)
+  
+for(irep in 1:nrep){
+  
+  print(irep)
+  obs_Y_true <- mat_obs_Y_norm[irep,]
+  obs_Y_exp_tilt <- mat_obs_Y_exp_tilt[irep,]
+  obs_Y_t <- mat_Y_obs_t[irep,]
+  
+  W_qp_true <- apply(abs(sweep(
+      F_theta_inv, 
+      1, emp_quantile(obs_Y_true, n_probs=n_qntls), "-"))^dgr,
+      2, mean)^(1/dgr)
+  
+  W_qp_exptilt <- apply(abs(sweep(
+      F_theta_inv, 
+      1, emp_quantile(obs_Y_exp_tilt, n_probs=n_qntls), "-"))^dgr,
+      2, mean)^(1/dgr)
+  
+  W_qp_t <- apply(abs(sweep(
+      F_theta_inv, 
+      1, emp_quantile(obs_Y_t, n_probs=n_qntls), "-"))^dgr,
+      2, mean)^(1/dgr)
+  
+  arr_W_qptheta <- sapply(1:length(vec_mus), function(j){
+      y_theta <- list_Ytheta[[irep]][,j]
+      
+      w <- apply(abs(sweep(
+        F_theta_inv, 
+        1, emp_quantile(y_theta, n_probs=n_qntls), "-"))^dgr,
+        2, mean)^(1/dgr)
+      
+      min(w)
+    })
+  
+  ## Here compute T_theta
+  T_ptheta <- arr_W_qptheta
+  
+  T_p_true <- min(W_qp_true)
+  T_p_exptilt  <- min(W_qp_exptilt)
+  T_p_t <- min(W_qp_t)
+  
+  I_theta_true <- arr_Ith_true[irep,] <- T_ptheta >= T_p_true
+  I_theta_exptilt <- arr_Ith_exptilt[irep,] <- T_ptheta >= T_p_exptilt
+  I_theta_t <- arr_Ith_t[irep,] <- T_ptheta >= T_p_t
+  
+  df_res <- data.frame(
+    theta=vec_mus, I_theta_true = as.numeric(I_theta_true),
+    I_theta_exptilt = as.numeric(I_theta_exptilt), 
+    I_theta_t = as.numeric(I_theta_t))
+  
+  bw_true <- npregbw(I_theta_true ~ theta, data = df_res)
+  bw_exptilt <- npregbw(I_theta_exptilt ~ theta, data = df_res)
+  bw_t <- npregbw(I_theta_t ~ theta, data = df_res)
+  
+  mod_kreg_true <- npreg(
+    I_theta_true ~ theta, data = df_res, bws=bw_true$bw)             
+  mod_kreg_exptilt <- npreg(
+    I_theta_exptilt ~ theta, data = df_res, bws=bw_exptilt$bw)             
+  mod_kreg_t <- npreg(I_theta_t ~ theta, data = df_res, bws=bw_t$bw)             
+    
+  arr_pval_norm[irep,] <- predict(
+    mod_kreg_true,
+    newdata=data.frame(theta=vec_mus_test), 
+    type='response')
+  arr_pval_exptilt[irep,] <- predict(
+    mod_kreg_exptilt,
+    newdata=data.frame(theta=vec_mus_test), 
+    type='response')
+  arr_pval_t[irep,] <- predict(
+    mod_kreg_t,
+    newdata=data.frame(theta=vec_mus_test), 
+    type='response')
+  
+}
+
+# p_v_rep <- mean(apply(arr_pval, 1, max) ,na.rm=T)
+# mean(p_v_rep, na.rm = T)
+
+```
+
+### Print results for the three distributions
+
+```{r}
+
+print("Wasserstein test statistic")
+print("estimated pvalue")
+
+print("Normal")
+mean(apply(arr_pval_norm, 1, max))
+mean(apply(arr_pval_norm, 1, max)) + c(-2,2)*sd(apply(arr_pval_norm, 1, max))/sqrt(nrep)
+
+print("Exponential tilt")
+mean(apply(arr_pval_exptilt, 1, max))
+mean(apply(arr_pval_exptilt, 1, max))+ c(-2,2)*sd(apply(arr_pval_exptilt, 1, max))/sqrt(nrep)
+
+print("t-distribution")
+mean(apply(arr_pval_t, 1, max))
+mean(apply(arr_pval_t, 1, max))+ c(-2,2)*sd(apply(arr_pval_t, 1, max))/sqrt(nrep)
+
+
+print("Non-rejection fraction")
+print("Normal")
+mean(apply(arr_pval_norm, 1, max)>= alpha_val)
+mean(apply(arr_pval_norm, 1, max)>= alpha_val) + c(-2,2)*sd(apply(arr_pval_norm, 1, max)>= alpha_val)/sqrt(nrep)
+
+print("Exponential tilt")
+mean(apply(arr_pval_exptilt, 1, max)>= alpha_val)
+mean(apply(arr_pval_exptilt, 1, max)>= alpha_val) + c(-2,2)*sd(apply(arr_pval_exptilt, 1, max)>= alpha_val)/sqrt(nrep)
+
+print("t-distribution")
+mean(apply(arr_pval_t, 1, max)>= alpha_val)
+mean(apply(arr_pval_t, 1, max)>= alpha_val)+c(-2,2)*sd(apply(arr_pval_t, 1, max)>= alpha_val)/sqrt(nrep)
+
+```
+
+## Kolmogorov-Smirnov test
+Example 1: Normal vs exponential tilt
+
+```{r}
+
+min_t <- mean(mat_obs_Y_norm)-5*sd(mat_obs_Y_norm)
+max_t <- mean(mat_obs_Y_norm)+5*sd(mat_obs_Y_norm)
+nx_vec <- 101 
+t_vec <- seq(min_t, max_t, length.out=nx_vec)
+
+hat_Ftheta_2 <- sapply(1:length(t_vec), 
+       function(ti){
+  sapply(1:length(vec_mus),
+         function(itheta){
+    mean(mat_Ytheta_2[,itheta]<= t_vec[ti])
+  })
+})
+
+```
+
+```{r}
+
+arr_pval_norm_KS <- array(dim=c(nrep, length(vec_mus_test)))
+arr_pval_exptilt_KS <- array(dim=c(nrep, length(vec_mus_test)))
+arr_pval_t_KS <- array(dim=c(nrep, length(vec_mus_test)))
+arr_Ith_norm_KS <- array(dim=c(nrep, length(vec_mus_test)))
+arr_Ith_exptilt_KS <- array(dim=c(nrep, length(vec_mus_test)))
+arr_Ith_t_KS <- array(dim=c(nrep, length(vec_mus_test)))
+
+for(irep in 1:nrep){
+  print(irep)
+  
+  obs_Y_true <- mat_obs_Y_norm[irep,]
+  obs_Y_exp_tilt <- mat_obs_Y_exp_tilt[irep,]
+  obs_Y_t <- mat_Y_obs_t[irep,]
+  
+  hat_Ftheta_1 <- sapply(1:length(t_vec), 
+         function(ti){
+    sapply(1:length(vec_mus),
+           function(itheta){
+      mean(list_Ytheta[[irep]][,itheta]<= t_vec[ti])
+    })
+  })
+  
+  T_theta <- lapply(
+    1:length(vec_mus), function(i){
+      sapply(1:length(vec_mus),
+               function(j){
+             abs(
+               hat_Ftheta_1[i,]-hat_Ftheta_2[j,])
+           })
+    })
+  
+  T_theta <- sapply(T_theta, function(t_theta){
+    min(apply(t_theta, 2, max))
+  })
+  
+  ## Obs values
+  hat_F_true <- sapply(1:length(t_vec), 
+         function(ti){
+      mean(
+        obs_Y_true <= t_vec[ti])
+  })
+  
+  hat_F_exp_tilt <- sapply(1:length(t_vec), 
+         function(ti){
+      mean(
+        obs_Y_exp_tilt <= t_vec[ti])
+  })
+  
+  hat_F_t <- sapply(1:length(t_vec), 
+         function(ti){
+      mean(
+        obs_Y_t <= t_vec[ti])
+  })
+  
+  ## Test statistics
+  T_star_true <- sapply(
+    1:length(vec_mus),
+    function(i){
+      abs(hat_F_true-hat_Ftheta_2[i,])
+  })
+  T_star_true <- min(apply(T_star_true, 2, max))
+  
+  T_star_exp_tilt <- sapply(
+    1:length(vec_mus),
+    function(i){
+      abs(hat_F_exp_tilt-hat_Ftheta_2[i,])
+  })
+  T_star_exp_tilt <- min(apply(T_star_exp_tilt, 2, max))
+  
+  T_star_t <- sapply(
+    1:length(vec_mus),
+    function(i){
+      abs(hat_F_t - hat_Ftheta_2[i,])
+  })
+  T_star_t <- min(apply(T_star_t, 2, max))
+  
+  I_theta_true <- arr_Ith_norm_KS[irep,] <- (
+    T_theta >= T_star_true)
+  I_theta_exptilt <- arr_Ith_exptilt_KS[irep,] <- (
+    T_theta >= T_star_exp_tilt)
+  I_theta_t <- arr_Ith_t_KS[irep,] <-  (
+    T_theta >= T_star_t)
+  
+  df_res <- data.frame(
+    theta=vec_mus, 
+    I_theta_true = as.numeric(I_theta_true),
+    I_theta_exptilt = as.numeric(I_theta_exptilt), 
+    I_theta_t = as.numeric(I_theta_t))
+  
+  bw_true <- npregbw(I_theta_true ~ theta, data = df_res)
+  bw_exptilt <- npregbw(I_theta_exptilt ~ theta, data = df_res)
+  bw_t <- npregbw(I_theta_t ~ theta, data = df_res)
+  
+  mod_kreg_true <- npreg(
+    I_theta_true ~ theta, data = df_res, bws=bw_true$bw)       
+  mod_kreg_exptilt <- npreg(
+    I_theta_exptilt ~ theta, data = df_res, bws=bw_exptilt$bw) 
+  mod_kreg_t <- npreg(
+    I_theta_t ~ theta, data = df_res, bws=bw_t$bw)  
+
+  arr_pval_norm_KS[irep,] <- predict(
+    mod_kreg_true,
+    newdata=data.frame(theta=vec_mus_test), 
+    type='response')
+  arr_pval_exptilt_KS[irep,] <- predict(
+    mod_kreg_exptilt,
+    newdata=data.frame(theta=vec_mus_test), 
+    type='response')
+  arr_pval_t_KS[irep,] <- predict(
+    mod_kreg_t,
+    newdata=data.frame(theta=vec_mus_test), 
+    type='response')
+  
+}
+
+# p_v_rep <- mean(apply(arr_pval, 1, max) )
+# mean(p_v_rep)
+
+```
+
+### Print results for the three distributions
+
+```{r}
+
+print("KS test statistic")
+print("estimated pvalue")
+print("Normal")
+mean(apply(arr_pval_norm_KS, 1, max))
+mean(apply(arr_pval_norm_KS, 1, max)) + c(-2,2)*sd(apply(arr_pval_norm_KS, 1, max))/sqrt(nrep)
+
+print("Exponential tilt")
+mean(apply(arr_pval_exptilt_KS, 1, max))
+mean(apply(arr_pval_exptilt_KS, 1, max))+ c(-2,2)*sd(apply(arr_pval_exptilt_KS, 1, max))/sqrt(nrep)
+
+print("t-distribution")
+mean(apply(arr_pval_t_KS, 1, max))
+mean(apply(arr_pval_t_KS, 1, max))+ c(-2,2)*sd(apply(arr_pval_t_KS, 1, max))/sqrt(nrep)
+
+print("frac not rejected.")
+print("Normal")
+mean(apply(arr_pval_norm_KS, 1, max)>= alpha_val)
+mean(apply(arr_pval_norm_KS, 1, max)>= alpha_val) + c(-2,2)*sd(apply(arr_pval_norm_KS, 1, max)>= alpha_val)/sqrt(nrep)
+
+print("Exponential tilt")
+mean(apply(arr_pval_exptilt_KS, 1, max)>= alpha_val)
+mean(apply(arr_pval_exptilt_KS, 1, max)>= alpha_val) + c(-2,2)*sd(apply(arr_pval_exptilt_KS, 1, max)>= alpha_val)/sqrt(nrep)
+
+print("t-distribution")
+mean(apply(arr_pval_t_KS, 1, max)>= alpha_val)
+mean(apply(arr_pval_t_KS, 1, max)>= alpha_val)+c(-2,2)*sd(apply(arr_pval_t_KS, 1, max)>= alpha_val)/sqrt(nrep)
+
+```
+
+## Plots results
+
+```{r}
+
+sel_i <- 10
+
+df_pval <- data.frame(
+  mu=rep(vec_mus_test, 3),
+  pval=c(arr_pval_norm_KS[sel_i,], arr_pval_t_KS[sel_i,],
+         arr_pval_exptilt_KS[sel_i,]),
+  type=rep(c("Normal", "t-distribution", "Exp. tilt"),
+           each=length(vec_mus_test))
+)
+
+df_pval <- df_pval %>% mutate(
+  type=factor(type, levels=c("Normal", "Exp. tilt",
+                             "t-distribution")))
+
+g1 <- df_pval %>% ggplot() +
+  geom_hline(yintercept = alpha_val, lwd=1.5, col="gray75") +
+  geom_line(aes(x=mu, y=pval, col=type, lty=type), 
+            lwd=2) +
+  geom_point(data=df_pval %>% group_by(type) %>%
+               summarize(mu=mu[which.max(pval)],
+                         pval=max(pval)),
+             aes(x=mu, y=pval, col=type, 
+                 shape=type, size=type), stroke=2, 
+             show.legend=F) +
+  theme_bw() + xlab(bquote(theta)) +
+  ylab(bquote(hat(pv)(theta))) +
+  theme(text = element_text(size=25),
+        legend.key.width = unit(4, "line"),
+        legend.position = "top",
+        legend.title = element_blank(),
+        axis.title.y = element_text(
+          margin = unit(c(0, 5, 0, 0), "mm"))) +
+  ylim(0,1) +
+  scale_color_manual(
+    name="legend", 
+    labels = c("Normal", "Exp. tilt",  "t-distribution"),
+    values = c("royalblue1", "indianred1","gold")) +
+  scale_shape_manual(
+    name="legend", 
+    labels = c( "Normal", "Exp. tilt", "t-distribution"),
+    values = c(18, 18, 18)) +
+  scale_size_manual(
+    name="legend", 
+    labels = c( "Normal", "Exp. tilt", "t-distribution"),
+    values = c(10, 10, 6)) +
+  scale_linetype_manual(
+    name="legend", 
+    labels = c( "Normal", "Exp. tilt", "t-distribution"),
+    values = c("solid", "solid", "42"))
+
+g1
+
+xax <- seq(-0, 10, .001)
+c_theta_beta <- mean(exp(poly_raw(
+  rnorm(1e6, true_mu, sd=true_sigma), 
+  init_pow=init_pow, pow=pow_tilt) %*% beta_vec))
+
+df_densities <- data.frame(
+  x=rep(xax, 3),
+  d=c(dnorm(xax, mean = true_mu, sd=true_sigma), 
+      dt(xax-true_mu, df=df_t),
+      (dnorm(xax, mean=true_mu, sd=true_sigma)*c(
+        exp(poly_raw(xax, init_pow = init_pow,
+                     pow=pow_tilt) %*% beta_vec)))/c_theta_beta),
+  type=rep(c("Normal", "t-distribution", "Exp. tilt"),
+           each=length(xax))
+)
+
+g2 <- df_densities %>% ggplot() +
+  geom_line(aes(x=x, y=d, col=type, lty=type), lwd=2) +
+  theme_bw() + xlab("x") +
+  ylab("density") +
+  theme(text = element_text(size=25),
+        legend.key.width = unit(4, "line"),
+        legend.position = "None",
+        legend.title = element_blank(),
+        axis.title.y = element_text(
+          margin = unit(c(0, 5, 0, 0), "mm"))) +
+  ylim(0,.6) +
+  scale_color_manual(
+    name="legend", 
+    labels = c("Exp. tilt", "Normal",  "t-distribution"),
+    values = c( "indianred1","royalblue1","gold")) +
+  scale_linetype_manual(
+    name="legend", 
+    labels = c("Exp. tilt", "Normal",  "t-distribution"),
+    values = c("solid", "solid", "42"))
+
+g2
+
+combined_plot <- grid.arrange(g1 + theme(legend.position = "None"), g2, ncol = 2) 
+  
+# plot1 with legend 
+g1_legend <- ggplot(
+  df_densities, 
+  aes(x = x, y = d, col=type, lty=type)) + 
+  geom_line(lwd=2) + theme_bw() + 
+  theme(legend.position = "top", 
+        text = element_text(size=30),
+        legend.key.width = unit(4, "line"),
+        legend.title = element_blank(),
+        axis.title.y = element_text(
+          margin = unit(c(0, 5, 0, 0), "mm"))) +
+  scale_color_manual(
+    name="legend", 
+    labels=c("Normal", "Exp. tilt",  "t-distribution"),
+    values = c("royalblue1", "indianred1","gold")) +
+  scale_linetype_manual(
+    name="legend", 
+    labels = c("Normal", "Exp. tilt",  "t-distribution"),
+    values = c("solid", "solid", "42"))
+  
+get_only_legend <- function(plot) { 
+  plot_table <- ggplot_gtable(ggplot_build(plot)) 
+  legend_plot <- which(sapply(plot_table$grobs, function(x) x$name) == "guide-box") 
+  legend <- plot_table$grobs[[legend_plot]] 
+  return(legend) 
+} 
+                            
+# extract legend from plot1 using above function 
+legend <- get_only_legend(g1_legend)    
+     
+# final combined plot with shared legend 
+grid.arrange(legend, combined_plot, nrow = 2, heights = c(1, 8))
+
+```
+
+
+

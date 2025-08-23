@@ -1,0 +1,1870 @@
+---
+title: "G and k distribution final notebook"
+author: "Lorenzo Tomaselli"
+date: "2024-10-11"
+output: html_document
+---
+
+
+```{r}
+
+library(dplyr)
+library(tidyverse)
+library(MASS)
+
+```
+
+```{r}
+
+#' Cross MMD function and matrix, adapted from 
+#' https://github.com/sshekhar17/PermFreeMMD/blob/main/src/utils.py
+crossMMD2 <- function(x, Y, k_band=1){
+  library(rdist)
+  n <- length(x)
+  m <- length(Y)
+  
+  # split the dataset into two equal parts
+  n1 <- n %/% 2 
+  m1 <- m %/% 2 
+  X1 <- x[1:n1] 
+  X2 <- x[(n1+1):(2*n1)]
+  Y1 <- Y[1:m1] 
+  Y2 <- Y[(m1+1):(2*m1)]
+  
+  # comptue the gram matrices
+  Kxx <- exp(
+    -cdist(X1, X2)^2/(sqrt(k_band)/2))
+  
+  Kyy <- exp(
+    -cdist(Y1, Y2)^2/(sqrt(k_band)/2))
+  
+  Kxy <- exp(
+    -cdist(X1, Y2)^2/(sqrt(k_band)/2))
+  
+  Kyx <- exp(
+    -cdist(Y1, X2)^2/(sqrt(k_band)/2))
+  
+  Ux = mean(Kxx) - mean(Kxy)
+  Uy = mean(Kyx) - mean(Kyy)
+  U = Ux - Uy
+  
+  term1 <- (
+    apply(Kxx, 1, mean)
+    - apply(Kxy, 1, mean) - Ux)^2
+  
+  sigX2 <- mean(term1) 
+  term2 <- (
+    apply(Kyx, 1, mean) 
+    - apply(Kyy, 1, mean) - Uy)^2
+  
+  sigY2 <- mean(term2) 
+  sig <- sqrt(sigX2/n1 + sigY2/m1)  
+  
+  # if not sig>0:
+  #     print(f'term1={term1}, term2={term2}, sigX2={sigX2}, sigY2={sigY2}')
+  #     raise Exception(f'The denominator is {sig}')
+  # obtain the statistic
+  
+  barxMMD <- U/sig 
+  
+  return(barxMMD)
+  
+}
+
+crossMMD2_matrix <- function(x, Y, k_band=1){
+  library(rdist)
+  # Adapted from https://github.com/sshekhar17/PermFreeMMD/blob/main/src/utils.py
+  n <- length(x)
+  m <- length(Y)
+  
+  # split the dataset into two equal parts
+  n1 <- n %/% 2 
+  m1 <- m %/% 2 
+  X1 <- x[1:n1] 
+  X2 <- x[(n1+1):(2*n1)]
+  Y1 <- Y[1:m1] 
+  Y2 <- Y[(m1+1):(2*m1)]
+  
+  # comptue the gram matrices
+  Kxx <- exp(
+    -cdist(X1, X2)^2/(sqrt(k_band)/2))
+  
+  Kyy <- exp(
+    -cdist(Y1, Y2)^2/(sqrt(k_band)/2))
+  
+  Kxy <- exp(
+    -cdist(X1, Y2)^2/(sqrt(k_band)/2))
+  
+  Kyx <- exp(
+    -cdist(Y1, X2)^2/(sqrt(k_band)/2))
+  
+  Ux = mean(Kxx) - mean(Kxy)
+  Uy = mean(Kyx) - mean(Kyy)
+  
+  U_mat = (
+    (apply(Kxx, 1, mean)
+     - apply(Kxy, 1, mean))
+    -(apply(Kyx, 1, mean) 
+      - apply(Kyy, 1, mean)))
+    #(Kxx-Kxy) - (Kyx-Kyy)
+  
+  term1 <- (
+    apply(Kxx, 1, mean) #CHECK
+    - apply(Kxy, 1, mean) - Ux)^2
+  
+  sigX2 <- mean(term1) 
+  term2 <- (
+    apply(Kyx, 1, mean) 
+    - apply(Kyy, 1, mean) - Uy)^2
+  
+  sigY2 <- mean(term2) 
+  sig <- sqrt(sigX2/n1 + sigY2/m1)  
+  
+  # if not sig>0:
+  #     print(f'term1={term1}, term2={term2}, sigX2={sigX2}, sigY2={sigY2}')
+  #     raise Exception(f'The denominator is {sig}')
+  # obtain the statistic
+  
+  barxMMD <- c(U_mat/sig)
+  
+  return(barxMMD)
+  
+}
+
+# Define functions for density ratio estimation inspired by
+# github.com/hoxo-m/densratio
+K_gaussian <- function(x, ci, sigma){
+  
+  t(sapply(1:length(x), function(i){
+    exp(-(x[i]-ci)^2/(2*sigma^2))
+    }))
+  
+}
+
+
+functions_LS_ratio_estimation <- function(
+    xn, xd, sigma, b=100, 
+    sample_cntr = T, 
+    sample_num = T, sample_mix = F,
+    min_center=-10, 
+    max_center=10, 
+    vec_centers = NULL, add_extr = F){
+  
+  b <- min(b, length(xn))
+  
+  if(sample_cntr){
+    if(sample_num){
+      sample_d <- xn
+    }else if(sample_mix){
+      
+      sample_d <- c(xn, xd)
+    
+    }else{
+      
+      sample_d <- xd
+    
+    }
+    
+    ci <- sample(sample_d, b)
+    
+    if(add_extr) ci <- c(min_center, ci, max_center)
+    
+  }else if(is.null(vec_centers)){
+    
+    ci <- seq(min(xn, xd, min_center,na.rm = T), 
+              max(xn, xd, max_center,na.rm = T), length.out=b)
+    
+  }else{
+    
+    ci <- vec_centers
+    
+    if(add_extr) ci <- c(
+      min_center, ci, max_center)
+    
+    b <- length(vec_centers)
+  }
+  
+  phi_n <- K_gaussian(xn, ci, sigma)
+  phi_d <- K_gaussian(xd, ci, sigma)
+  
+  return(list(
+    H = t(phi_d) %*% phi_d/length(xd),
+    h = apply(phi_n, 2, mean),
+    Xn = phi_n,
+    Xd = phi_d, 
+    ci = ci
+  ))
+}
+
+
+#' Function to generate data from g and k distribution
+rgk_f <- function(z, theta){
+  # function adapted from https://github.com/dennisprangle/gk/blob/master/R/z2gk.R
+  z_squared = z^2
+  term1 = (1+.8*tanh(theta[3]*z/2))
+  term2 = z*(1+z_squared)^exp(theta[4])
+  
+  ##Correct edge cases
+  ##(likely to be rare so no need for particularly efficient code)
+  term1[theta[3]==0] = 1 ##Avoids possibility of 0*Inf
+  zbig = which(is.infinite(z_squared))
+  term2[zbig] = sign(z[zbig]) * abs(z[zbig])^(1 + 2*exp(theta[4])[zbig]) ##Correct when abs(z) large or infinite
+  
+  ##Return output
+  zgk <- theta[1] + theta[2]*term1*term2
+  zgk
+}
+
+# Quantile function for the g and k distribution
+qgk <- function(x, theta){
+  theta[1]+theta[2]*(1+0.8*(1-exp(-theta[3]*qnorm(x)))/(1+exp(-theta[3]*qnorm(x))))*(1+(qnorm(x))^2)^(exp(theta[4]))*qnorm(x)
+}
+
+```
+
+
+# Generate data from the model
+## True model
+
+```{r}
+
+set.seed(1234)
+sd_g <- 20
+mu_g <- 5
+theta_star <- c(2.5, 1.5, 1.5, -log(2))
+n <- 2000
+ntrain <- 2000
+
+delta_weight <- 0.01
+alpha_lev <- 0.05
+
+theta_grid <- expand_grid(
+  theta1=sort(
+    c(seq(0.05, 4, length.out=7),
+      theta_star[1])), 
+  theta2=sort(
+    c(seq(0.05, 4, length.out=7),
+      theta_star[2])), 
+  theta3=sort(
+    c(seq(0.05, 4, length.out=7),
+      theta_star[3])), 
+  theta4=sort(
+    c(seq(-.9, -.1, length.out=7),
+      theta_star[4])))
+
+n_theta_used <- nrow(theta_grid)
+n_par <- ncol(theta_grid)
+
+idx_sel_theta <- sample(
+  1:nrow(theta_grid), n_theta_used
+)
+
+sel_theta <- theta_grid
+  
+z_obs <- rnorm(n)
+z_model <- rnorm(n)
+z_model_train <- rnorm(ntrain)
+
+gk_val_obs <- rgk_f(z_obs, theta_star)
+
+gk_theta <- sapply(
+  1:nrow(sel_theta), function(i){
+  
+  theta_vec <- c(
+    unlist(sel_theta[i,]))
+  
+  rgk_f(z_model, theta_vec)
+  
+})
+
+gk_theta_train <- sapply(
+  1:nrow(sel_theta), function(i){
+  
+  theta_vec <- c(
+    unlist(sel_theta[i,]))
+  
+  rgk_f(z_model_train, theta_vec)
+  
+})
+
+
+Y_theta_sim <- gk_theta
+Y_theta_train <- gk_theta_train
+mat_Y_obs <- gk_val_obs
+
+```
+
+
+# MDPD
+## CV procedure to select parameters of density ratio terms
+
+```{r}
+# CV procedure adapted from github.com/hoxo-m/densratio
+
+# parameters
+sigma_vals <- c(
+   10^seq(-4, 1), 5*10^seq(-4, 1))
+
+lambda_vals <- c(
+  10^seq(-4, 1), 5*10^seq(-4, 1))
+
+b_vals <- c(25, 51, 101, 151, 201) 
+
+# sample size 
+n_m <- n*2
+
+nd <- n_m %/% 4
+nn <- n_m %/% 4
+
+obs_Y <- mat_Y_obs
+
+x_n <- sample(obs_Y, nn, replace = T)
+
+x_d <- rnorm(
+  nd, mean = mu_g,
+  sd = sd_g)
+
+arr_val_LOOCV <- array(
+  dim=c(length(sigma_vals), 
+        length(lambda_vals), 
+        length(b_vals)))
+
+min_center <- -5
+max_center <- 40
+
+for(ib in 1:length(b_vals)){
+  
+  b <- b_vals[ib]
+  print(b)
+  
+  for(j in 1:length(lambda_vals)){
+    for(k in 1:length(sigma_vals)){
+      
+      list_res_LOOC <- functions_LS_ratio_estimation(
+        x_n, x_d, sigma_vals[k], b=b, 
+        sample_cntr = F, 
+        min_center=min_center,
+        max_center=max_center,
+        )
+        
+      lambda <- lambda_vals[j]
+      h <- list_res_LOOC$h
+      H <- list_res_LOOC$H
+      Xd <- t(list_res_LOOC$Xd)
+      Xn <- t(list_res_LOOC$Xn)
+      
+      hat_B <- H + lambda*(nd-1)/nd * diag(1, b)
+      hat_Bm1 <- solve(hat_B)
+      hat_B0 <- (
+        hat_Bm1 %*% h %*% t(rep(1, nn))
+        + hat_Bm1 %*% Xd %*% diag(
+          c((t(h) %*% hat_Bm1 %*% Xd)/(
+            nd*t(rep(1,nn))-t(rep(1,b))%*%(Xd*(hat_Bm1 %*% Xd))))))
+      
+      hat_B1 <- (
+        hat_Bm1 %*% Xn
+        + hat_Bm1 %*% Xd %*% diag(
+          c((t(rep(1, b)) %*% (Xn * (hat_Bm1 %*% Xd)))/(
+            nd*t(rep(1,nn))-t(rep(1,b))%*%(Xd*(hat_Bm1 %*% Xd))))))
+      
+      hat_B2 <- (nd-1)/(nd*(nn-1))*(nn*hat_B0 - hat_B1)
+      hat_B2[hat_B2 < 0] <- 0
+      
+      wd <- t(t(rep(1,b))%*%(Xd*hat_B2))
+      wn <- t(t(rep(1,b))%*%(Xn*hat_B2))
+      
+      arr_val_LOOCV[k,j, ib] <- t(wd)%*%wd/(2*nd) - t(rep(1,nn))%*%wn/nn
+      
+    }
+  }
+}
+
+idx_min_LOOCV <- which(arr_val_LOOCV == min(arr_val_LOOCV), arr.ind=TRUE) 
+hat_sigma <- sigma_vals[idx_min_LOOCV[1]]
+hat_lambda <- lambda_vals[idx_min_LOOCV[2]]
+hat_b <- b <- b_vals[idx_min_LOOCV[3]]
+
+## Plot one estimated density ratio from the model
+# xaxis <- seq(-5, 50, .1)
+# 
+# true_theta_ix <- which.min(apply(abs(sweep(theta_grid, 2, theta_star, "-"))^2, 1, sum))
+# ix <- 2432#1537
+# list_vals <- functions_LS_ratio_estimation(
+#   Y_theta_sim[,ix],#2496],#[,1537],#x_n, 
+#   x_d, sigma=hat_sigma, b=b)
+# 
+# hat_beta_mat <- c(
+#   solve(list_vals$H + hat_lambda*diag(rep(1, b))) %*% list_vals$h)
+# 
+# hat_beta_mat[hat_beta_mat < 0] <- 0
+# 
+# hat_r <- K_gaussian(
+#   xaxis, list_vals$ci, hat_sigma
+#   ) %*% hat_beta_mat
+# 
+# hist(
+#   Y_theta_sim[,ix],#2496],#[,1537],
+#      probability = T, breaks=100,
+#      xlim=c(min(xaxis), max(xaxis)),
+#      main = "", ylim=c(0, max(hat_r*dnorm(xaxis,sd=sd_g))))
+# points(seq(min_center, max_center, length.out=b), rep(0,b), cex=.5)
+# lines(xaxis, hat_r*dnorm(xaxis,sd=sd_g), lwd=2,
+#      type='l', xlab='x', ylab='r(x)*g(x)')
+# legend('topright', legend=c(bquote('r(x)g(x)'), 
+#                             bquote(kernel~centers)), col='black', 
+#        lwd = c(2, NA), pch=c(NA, 21)
+#        )
+#
+
+# xaxis <- seq(-5, 50, .1)
+# true_theta_ix <- which.min(apply(abs(sweep(theta_grid, 2, theta_star, "-"))^2, 1, sum))
+# ix <- true_theta_ix#1537
+# list_vals <- functions_LS_ratio_estimation(
+#   Y_theta_sim[,ix],#2496],#[,1537],#x_n, 
+#   x_d, sigma=hat_sigma, b=b)
+# 
+# hat_beta_mat <- c(
+#   solve(list_vals$H + hat_lambda*diag(rep(1, b))) %*% list_vals$h)
+# 
+# hat_beta_mat[hat_beta_mat < 0] <- 0
+# #true_theta_ix
+# hat_r <- K_gaussian(
+#   xaxis, list_vals$ci, hat_sigma
+#   ) %*% hat_beta_mat
+# 
+# 
+# hist(
+#   Y_theta_sim[,ix],#2496],#[,1537],#mat_Y_obs,
+#      probability = T, breaks=100,
+#      xlim=c(min(xaxis), max(xaxis)),
+#      main = "", ylim=c(0, max(hat_r*dnorm(xaxis,sd=sd_g))))
+# points(seq(min_center, max_center, length.out=b), rep(0,b), cex=.5)
+# lines(xaxis, hat_r*dnorm(xaxis,sd=sd_g), lwd=2,
+#      type='l', xlab='x', ylab='r(x)*g(x)')
+# legend('topright', legend=c(bquote('r(x)g(x)'), 
+#                             bquote(kernel~centers)), col='black', 
+#        lwd = c(2, NA), pch=c(NA, 21)
+#        )
+
+```
+
+
+## Inference using cross validated hyperparameters
+### Estimation of density ratio terms
+
+```{r}
+
+set.seed(123)
+n_t <- nrow(theta_grid)
+X_g_train <- rnorm(ntrain, mu_g, sd=sd_g)
+X_g <- rnorm(n, mu_g, sd=sd_g)
+
+arr_terms_s_theta <- array(dim=c(n_t, b))
+arr_centers_s_theta <- array(dim=c(n_t, b))   
+for(i in 1:n_t){
+  # Estimate ratio model/g
+  list_vals_1 <- functions_LS_ratio_estimation(
+    Y_theta_train[,i], X_g_train,
+    sigma=hat_sigma, b=b, sample_cntr = F, 
+    min_center = min_center, 
+    max_center = max_center)
+  
+  hat_beta_mat_1 <- c(
+    solve(list_vals_1$H + hat_lambda*diag(rep(1, b))
+          ) %*% list_vals_1$h)
+  
+  hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+  
+  arr_terms_s_theta[i,] <- hat_beta_mat_1
+  arr_centers_s_theta[i,] <- list_vals_1$ci
+  
+}
+
+```
+
+### Relative fit confidence sets
+
+```{r}
+
+set.seed(101010)
+delta_weight <- 0.01
+alpha_lev <- 0.05
+
+# Data splitting in D0 and D1
+theta_mat <- as.matrix(sel_theta)
+ix_D0 <- sample(1:n, (n%/%2))
+ix_D1 <- (1:n)[!((1:n) %in% ix_D0)]
+
+Y0 <- mat_Y_obs[ix_D0]
+X0 <- X_g[ix_D0]
+Y_theta0 <- Y_theta_sim[ix_D0,]
+
+Y1 <- mat_Y_obs[ix_D1]
+X1 <- X_g[ix_D1]
+Y_theta1 <- Y_theta_sim[ix_D1,]
+
+list_vals_1 <- functions_LS_ratio_estimation(
+    Y0, X_g_train,
+    sigma=hat_sigma, b=b, sample_cntr = F, 
+    min_center = min_center, 
+    max_center = max_center)
+  
+hat_beta_mat_1 <- c(
+    solve(list_vals_1$H + hat_lambda*diag(rep(1, b))
+          ) %*% list_vals_1$h)
+  
+hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+
+arr_terms_obs_0 <- hat_beta_mat_1
+arr_centers_obs_0 <- list_vals_1$ci
+
+list_vals_1 <- functions_LS_ratio_estimation(
+    Y1, X_g_train,
+    sigma=hat_sigma, b=b, sample_cntr = F, 
+    min_center = min_center, 
+    max_center = max_center)
+  
+hat_beta_mat_1 <- c(
+    solve(list_vals_1$H + hat_lambda*diag(rep(1, b))
+          ) %*% list_vals_1$h)
+  
+hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+
+arr_terms_obs_1 <- hat_beta_mat_1
+arr_centers_obs_1 <- list_vals_1$ci
+
+gamma_val <- 1
+
+L2_0 <- sapply(
+  1:n_t, 
+  function(i){
+    
+    t1 <- (1+gamma_val)*(((
+      K_gaussian(
+        Y_theta0[,i], 
+        arr_centers_s_theta[i,],
+        hat_sigma
+        ) %*% arr_terms_s_theta[i,]
+      )*dnorm(
+        Y_theta0[,i], 
+        mu_g, sd_g))^gamma_val)
+      
+    t2 <- -gamma_val*(1+1/gamma_val)*((
+      K_gaussian(
+        Y_theta0[,i], 
+        arr_centers_s_theta[i,],
+        hat_sigma
+        ) %*% arr_terms_s_theta[i,]
+      )^(gamma_val-1))*(K_gaussian(
+        Y_theta0[,i], 
+        arr_centers_obs_0, 
+        hat_sigma
+        ) %*% arr_terms_obs_0)*(
+          dnorm(
+            Y_theta0[,i], 
+            mu_g, sd_g)^gamma_val)
+    
+    t3 <- -(1+1/gamma_val)*(
+      ((
+        K_gaussian(Y0, 
+        arr_centers_s_theta[i,],
+        hat_sigma
+        ) %*% arr_terms_s_theta[i,]
+      )*dnorm(Y0, mu_g, sd_g))^gamma_val)
+    
+    t4 <- -gamma_val*(
+      (dnorm(X0, mu_g, sd_g)^gamma_val)*((
+        K_gaussian(
+          X0, arr_centers_s_theta[i,],
+          hat_sigma
+          ) %*% arr_terms_s_theta[i,]
+        )^(gamma_val+1)))
+    
+    t5 <- + gamma_val*(1+1/gamma_val)*(
+      (K_gaussian(
+        X0, 
+        arr_centers_obs_0, hat_sigma
+        ) %*% arr_terms_obs_0)*((
+          K_gaussian(
+            X0, arr_centers_s_theta[i,], 
+            hat_sigma
+            ) %*% arr_terms_s_theta[i,]
+          )^gamma_val)*(
+            dnorm(
+              X0, mu_g, sd_g)^gamma_val))
+    
+    t1 + t2 + t3 + t4 + t5
+    
+  })
+
+L2_1 <- sapply(
+  1:n_t, 
+  function(i){
+    
+    t1 <- (1+gamma_val)*(((
+      K_gaussian(
+        Y_theta1[,i], 
+        arr_centers_s_theta[i,],
+        hat_sigma
+        ) %*% arr_terms_s_theta[i,]
+      )*dnorm(
+        Y_theta1[,i], 
+        mu_g, sd_g))^gamma_val)
+      
+    t2 <- -gamma_val*(1+1/gamma_val)*((
+      K_gaussian(
+        Y_theta1[,i], 
+        arr_centers_s_theta[i,],
+        hat_sigma
+        ) %*% arr_terms_s_theta[i,]
+      )^(gamma_val-1))*(K_gaussian(
+        Y_theta1[,i], 
+        arr_centers_obs_1, 
+        hat_sigma
+        ) %*% arr_terms_obs_1)*(
+          dnorm(
+            Y_theta1[,i], 
+            mu_g, sd_g)^gamma_val)
+    
+    t3 <- -(1+1/gamma_val)*(
+      ((
+        K_gaussian(Y1, 
+        arr_centers_s_theta[i,],
+        hat_sigma
+        ) %*% arr_terms_s_theta[i,]
+      )*dnorm(Y1, mu_g, sd_g))^gamma_val)
+    
+    t4 <- -gamma_val*(
+      (dnorm(X1, mu_g, sd_g)^gamma_val)*((
+        K_gaussian(
+          X1, arr_centers_s_theta[i,],
+          hat_sigma
+          ) %*% arr_terms_s_theta[i,]
+        )^(gamma_val+1)))
+    
+    t5 <- + gamma_val*(1+1/gamma_val)*(
+      (K_gaussian(
+        X1, 
+        arr_centers_obs_1, hat_sigma
+        ) %*% arr_terms_obs_1)*((
+          K_gaussian(
+            X1, arr_centers_s_theta[i,], 
+            hat_sigma
+            ) %*% arr_terms_s_theta[i,]
+          )^gamma_val)*(
+            dnorm(
+              X1, mu_g, sd_g)^gamma_val))
+    
+    mean(t1) + mean(t2) + mean(t3) + mean(t4) + mean(t5)
+    
+  })
+
+idx_hat_theta_1 <- which.min(L2_1)
+
+
+T_L2_i <- (
+  L2_0 - L2_0[,idx_hat_theta_1]
+  + delta_weight*array(
+    rnorm(prod(dim(L2_0))),
+    dim=dim(L2_0))
+  )
+
+T_L2_bar <- apply(T_L2_i, 2, mean)
+
+hat_s2_p_delta <- apply(
+  sweep(T_L2_i, 2, T_L2_bar, '-')^2,
+  2, mean)
+  
+bool_cs <- T_L2_bar < qnorm(1-alpha_lev)*sqrt(hat_s2_p_delta/nrow(T_L2_i))
+
+arr_CI_RUI_L2_gk <- rbind(
+  apply(sel_theta[bool_cs,], 2, min), 
+  apply(sel_theta[bool_cs,], 2, max))
+  
+arr_curve_RUI_L2_gk <- apply(
+  L2_0, 2, mean)
+
+```
+
+### Exploratory plotting of results
+
+```{r}
+
+df_L2 <- data.frame(L2 = arr_curve_RUI_L2_gk) %>% 
+  bind_cols(sel_theta) 
+
+df_l2_res <- df_L2 %>% pivot_longer(
+  !L2, 
+  names_to = "parameter",
+  values_to = "param_value")
+
+df_CS <- df_CS_L2 <- data.frame(rbind(
+  arr_CI_RUI_L2_gk[,1], 
+  arr_CI_RUI_L2_gk[,2], 
+  arr_CI_RUI_L2_gk[,3], 
+  arr_CI_RUI_L2_gk[,4]), 
+  parameter= c("location", "scale",
+               "skewness", "kurtosis"), 
+  minimum= as.numeric(unlist(df_L2 %>% summarize(
+    theta1[which.min(L2)], 
+    theta2[which.min(L2)],
+    theta3[which.min(L2)],
+    theta4[which.min(L2)])))) %>%
+  rename(CI_low=X1, CI_up=X2)
+
+## Exploratory plots
+# df_CS %>% 
+#   ggplot() +
+#   geom_vline(data=data.frame(
+#     parameter= c("location", "scale", "skewness", "kurtosis"), 
+#     value= theta_star[1:4]
+#   ), aes(xintercept = value), col='red', lwd=1.5) +
+#   geom_segment(
+#     aes(x=CI_low, xend=CI_up, y=0, yend=0), 
+#     lwd=1.5) +
+#   geom_point(aes(x=minimum, y=0), size=2) +
+#   theme_bw() + 
+#   xlab(bquote(theta)) + 
+#   geom_point(data= data.frame(
+#     xmin=as.numeric(unlist(
+#       sel_theta %>% summarize(
+#         location=min(theta1), 
+#         scale=min(theta2),
+#         skewness=min(theta3),
+#         kurtosis=min(theta4))))) %>% 
+#       mutate(parameter=c(
+#         "location", "scale",
+#         "skewness", "kurtosis")), 
+#   aes(x=xmin, y=0), col="white", alpha=0.0) + 
+#   geom_point(data= data.frame(
+#     xmax= as.numeric(unlist(
+#       sel_theta %>% summarize(
+#         location=min(theta1), 
+#         scale=min(theta2),
+#         skewness=min(theta3),
+#         kurtosis=min(theta4))))) %>% 
+#       mutate(parameter=c("location", "scale",
+#                          "skewness","kurtosis")
+#              ), 
+#   aes(x=xmax, y=0), col="white", alpha=0.0) + 
+#   facet_wrap(.~parameter, scales = "free_x") 
+
+df_L2 <- df_L2 %>% pivot_longer(
+    !L2, names_to = "parameter", values_to = "param_value"
+  ) %>% group_by(
+  parameter, param_value) %>% 
+  summarize(L2=min(L2)) %>% 
+  mutate(parameter=recode(
+    parameter,
+    "theta1" = "location",
+    "theta2" = "scale",
+    "theta3" = "skewness",
+    "theta4" = "kurtosis"))
+
+
+g_l2 <- df_L2  %>%
+  ggplot() +
+  geom_vline(data=data.frame(
+    parameter= c(
+      "location", "scale", 
+      "skewness", "kurtosis"), 
+    value= theta_star[1:4]
+  ), aes(xintercept = value), 
+  col='indianred1', lwd=1.25) +
+  geom_segment(
+    data=df_CS %>% left_join(
+      by="parameter",
+      df_L2 %>%
+        mutate(parameter=recode(
+        parameter,
+        "theta1" = "location",
+        "theta2" = "scale",
+        "theta3" = "skewness",
+        "theta4" = "kurtosis")) %>% 
+      group_by(parameter) %>%
+        summarize(min_L2=min(L2))
+    ),
+    aes(x=CI_low-.15, xend=CI_up+.15, 
+        y=min_L2, yend=min_L2), 
+    lwd=2, col='royalblue3') +
+  geom_point(aes(
+    x=param_value, y=L2), size=3) +
+  geom_line(aes(
+    x=param_value, y=L2), linewidth=1) +
+  # ylim(-0.1, .2) +
+  geom_point(
+    data= df_CS  %>% left_join(
+      by="parameter",
+      df_L2 %>%
+        mutate(parameter=recode(
+        parameter,
+        "theta1" = "location",
+        "theta2" = "scale",
+        "theta3" = "skewness",
+        "theta4" = "kurtosis")) %>% group_by(parameter) %>%
+        summarize(min_L2=min(L2))
+    ),
+    aes(x=minimum, y=min_L2), pch=23,
+      size=6, fill=alpha('gray85', .25),  col='gray5', stroke=1.) +
+  facet_wrap(~factor(parameter, levels=c(
+        "location", "scale", "skewness", "kurtosis")), 
+        scales = "free_x", nrow=1) +
+  # geom_hline(yintercept = 0, col='gray') +
+  theme_bw() + xlab("") + ylab(bquote(L[2]~"("~p[theta]~","~ p~")")) +
+  scale_y_continuous(labels = ~ sprintf(fmt = "%0.1e", .)) + 
+  #function(x) format(x, justify = "left", scientific = TRUE)) +
+  theme(axis.text.y=element_text(margin=ggplot2::margin(r=2)), 
+        # text = element_text(size=20), 
+        # axis.title=element_text(size=25),
+        strip.background = element_rect(
+          color="black", fill="whitesmoke", size=1., linetype="solid"), 
+        strip.text = element_text(face='bold', size=10)) 
+g_l2
+
+
+g_l2_wo_CS <- df_L2  %>%
+  ggplot() +
+  geom_line(aes(
+    x=param_value, y=L2), linewidth=2) +
+  geom_vline(data=data.frame(
+    parameter= c(
+      "location", "scale", 
+      "skewness", "kurtosis"), 
+    value= theta_star[1:4]
+  ), aes(xintercept = value), 
+  col='red', lwd=2) +
+  geom_point(
+    data= df_CS  %>% left_join(
+      by="parameter",
+      df_L2 %>%
+        mutate(parameter=recode(
+        parameter,
+        "theta1" = "location",
+        "theta2" = "scale",
+        "theta3" = "skewness",
+        "theta4" = "kurtosis")) %>% group_by(parameter) %>%
+        summarize(min_L2=min(L2))
+    ),
+    aes(x=minimum, y=min_L2), size=2, pch=18,
+    col='royalblue1') +
+  facet_wrap(~factor(parameter, levels=c(
+        "location", "scale", "skewness", "kurtosis")), 
+        scales = "free_x", nrow=1) +
+  theme_bw() + xlab("") + ylab(bquote(L[2](p, p[theta]))) +
+  scale_y_continuous(labels = ~ sprintf(fmt = "%0.1e", .)) + 
+  #function(x) format(x, justify = "left", scientific = TRUE)) +
+  theme(axis.text.y=element_text(margin=ggplot2::margin(r=2)), 
+        text = element_text(size=20), 
+        axis.title=element_text(size=25),
+        strip.background = element_rect(
+          color="black", fill="whitesmoke", size=1., linetype="solid"), 
+        strip.text = element_text(face='bold', size=20)) + 
+  coord_cartesian(
+    ylim=c(min(df_L2$L2), -0.05))
+g_l2_wo_CS
+
+```
+
+# Hellinger
+## CV procedure to select parameters of density ratio terms
+
+```{r}
+# CV procedure adapted from github.com/hoxo-m/densratio
+
+# parameters
+sigma_vals <- c(
+   10^seq(-4, 1), 5*10^seq(-4, 1))
+
+lambda_vals <- c(
+  10^seq(-4, 1), 5*10^seq(-4, 1))
+
+b_vals <- c(25, 51, 101, 151, 201) 
+
+# sample sizes
+n_m <- n*2
+
+nd <- n_m %/% 2
+nn <- n_m %/% 2
+
+obs_Y <- mat_Y_obs
+
+x_n <- sample(obs_Y, nn, replace = T)
+
+x_d <- rnorm(
+  nd, mean = mu_g,
+  sd = sd_g)
+
+arr_val_LOOCV <- array(
+  dim=c(length(sigma_vals), 
+        length(lambda_vals), 
+        length(b_vals)))
+
+min_center <- -5
+max_center <- 40
+
+for(ib in 1:length(b_vals)){
+  
+  b <- b_vals[ib]
+  print(b)
+  
+  for(j in 1:length(lambda_vals)){
+    for(k in 1:length(sigma_vals)){
+      
+      list_res_LOOC <- functions_LS_ratio_estimation(
+        x_n, x_d, sigma_vals[k], b=b, 
+        sample_cntr = F, 
+        min_center=min_center,
+        max_center=max_center,
+        )
+        
+      lambda <- lambda_vals[j]
+      h <- list_res_LOOC$h
+      H <- list_res_LOOC$H
+      Xd <- t(list_res_LOOC$Xd)
+      Xn <- t(list_res_LOOC$Xn)
+      
+      hat_B <- H + lambda*(nd-1)/nd * diag(1, b)
+      hat_Bm1 <- solve(hat_B)
+      hat_B0 <- (
+        hat_Bm1 %*% h %*% t(rep(1, nn))
+        + hat_Bm1 %*% Xd %*% diag(
+          c((t(h) %*% hat_Bm1 %*% Xd)/(
+            nd*t(rep(1,nn))-t(rep(1,b))%*%(Xd*(hat_Bm1 %*% Xd))))))
+      
+      hat_B1 <- (
+        hat_Bm1 %*% Xn
+        + hat_Bm1 %*% Xd %*% diag(
+          c((t(rep(1, b)) %*% (Xn * (hat_Bm1 %*% Xd)))/(
+            nd*t(rep(1,nn))-t(rep(1,b))%*%(Xd*(hat_Bm1 %*% Xd))))))
+      
+      hat_B2 <- (nd-1)/(nd*(nn-1))*(nn*hat_B0 - hat_B1)
+      hat_B2[hat_B2 < 0] <- 0
+      
+      wd <- t(t(rep(1,b))%*%(Xd*hat_B2))
+      wn <- t(t(rep(1,b))%*%(Xn*hat_B2))
+      
+      arr_val_LOOCV[k,j, ib] <- t(wd)%*%wd/(2*nd) - t(rep(1,nn))%*%wn/nn
+      
+    }
+  }
+}
+
+idx_min_LOOCV <- which(arr_val_LOOCV == min(arr_val_LOOCV), arr.ind=TRUE) 
+hat_sigma <- sigma_vals[idx_min_LOOCV[1]]
+hat_lambda <- lambda_vals[idx_min_LOOCV[2]]
+hat_b <- b <- b_vals[idx_min_LOOCV[3]]
+
+## Plot estimated density ratio from the observed data
+# list_vals <- functions_LS_ratio_estimation(
+#   x_n, x_d, sigma=hat_sigma, b=b)
+# 
+# hat_beta_mat <- c(
+#   solve(list_vals$H + hat_lambda*diag(rep(1, b))) %*% list_vals$h)
+# 
+# hat_beta_mat[hat_beta_mat < 0] <- 0 
+# 
+# xaxis <- seq(-5, 50, .1)
+# 
+# hat_r <- K_gaussian(
+#   xaxis, list_vals$ci, hat_sigma
+#   ) %*% hat_beta_mat
+# 
+# 
+# hist(mat_Y_obs, probability = T, xlim=c(min(xaxis), max(xaxis)),
+#      main = "", ylim=c(0, max(hat_r*dnorm(xaxis,sd=sd_g))))
+# points(seq(min_center, max_center, length.out=b), rep(0,b), cex=.5)
+# lines(xaxis, hat_r*dnorm(xaxis,sd=sd_g), lwd=2,
+#      type='l', xlab='x', ylab='r(x)*g(x)')
+# legend('topright', legend=c(bquote('r(x)g(x)'), 
+#                             bquote(kernel~centers)), col='black', 
+#        lwd = c(2, NA), pch=c(NA, 21)
+#        )
+
+```
+
+
+## Inference 
+### Estimation of density ratio terms
+
+```{r}
+
+set.seed(123)
+n_t <- nrow(theta_grid)
+X_g_train <- rnorm(ntrain, mu_g, sd=sd_g)
+X_g <- rnorm(n, mu_g, sd=sd_g)
+
+# Estimate ratio model/g
+list_vals_1 <- functions_LS_ratio_estimation(
+  gk_val_obs, X_g_train,
+  sigma=hat_sigma, b=b, sample_cntr = F, 
+  min_center = min_center, max_center = max_center)
+
+hat_beta_mat_1 <- c(
+  solve(list_vals_1$H + hat_lambda*diag(rep(1, b))
+        ) %*% list_vals_1$h)
+
+hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+
+arr_terms_r_theta <- hat_beta_mat_1
+arr_centers_r_theta <- list_vals_1$ci
+
+# }
+
+arr_terms_s_theta <- array(dim=c(n_t, b))
+arr_centers_s_theta <- array(dim=c(n_t, b))   
+
+for(i in 1:n_t){
+  # Estimate ratio model/g
+  list_vals_1 <- functions_LS_ratio_estimation(
+    Y_theta_sim[,i], X_g_train,
+    sigma=hat_sigma, b=b, sample_cntr = F, 
+    min_center = min_center, max_center = max_center)
+  
+  hat_beta_mat_1 <- c(
+    solve(list_vals_1$H + hat_lambda*diag(rep(1, b))
+          ) %*% list_vals_1$h)
+  
+  hat_beta_mat_1[hat_beta_mat_1 < 0] <- 0
+  
+  arr_terms_s_theta[i,] <- hat_beta_mat_1
+  arr_centers_s_theta[i,] <- list_vals_1$ci
+  
+}
+
+r_theta_Y <- K_gaussian(
+  gk_val_obs,
+  arr_centers_r_theta,
+  hat_sigma
+) %*% matrix(arr_terms_r_theta, ncol=1)
+
+
+r_theta_X <- sapply(
+  1:n_t, function(i){
+    K_gaussian(
+      as.numeric(unlist(gk_theta[,i])),
+      arr_centers_r_theta,
+      hat_sigma
+    ) %*% matrix(arr_terms_r_theta, ncol=1)
+})
+
+s_theta_Y <- sapply(1:n_t, function(i){
+  K_gaussian(
+    gk_val_obs, 
+    arr_centers_s_theta[i,], 
+    hat_sigma
+    ) %*% arr_terms_s_theta[i,]
+})
+
+s_theta_X <- sapply(1:n_t, function(i){
+  K_gaussian(
+    as.numeric(unlist(gk_theta[,i])),
+    arr_centers_s_theta[i,], hat_sigma
+    ) %*% arr_terms_s_theta[i,]
+})
+
+```
+
+### Relative fit confidence sets
+
+```{r}
+
+trm <- 0.01
+set.seed(101010)
+
+# sample splitting in D0 and D1 for relative fit sets
+ix_D0 <- sample(1:n, (n%/%2))
+ix_D1 <- (1:n)[!((1:n) %in% ix_D0)]
+
+theta_mat <- as.matrix(sel_theta)
+mat_Y_obs <- gk_val_obs
+Y_theta_sim <- as.matrix(gk_theta)
+
+Y0 <- mat_Y_obs[ix_D0]
+X0 <- Y_theta_sim[ix_D0, ]
+
+Y1 <- mat_Y_obs[ix_D1]
+X1 <- Y_theta_sim[ix_D1, ]
+
+psi_0 <- sapply(
+  1:n_t, 
+  function(i){
+    
+    hat_r_Y0 <- r_theta_Y[ix_D0]
+    hat_s_Y0 <- s_theta_Y[ix_D0,i]
+    
+    hat_s_X0 <- s_theta_X[ix_D0,i]
+    hat_r_X0 <- r_theta_X[ix_D0,i]
+    
+    t1 <- sqrt(hat_s_Y0/hat_r_Y0)
+    t1[c(hat_r_Y0)*dnorm(Y0, mu_g ,sd_g) < trm] <- .0
+    
+    t2 <- sqrt(hat_r_X0/hat_s_X0)
+    t2[c(hat_s_X0)*dnorm(X0[,i], mu_g ,sd_g) < trm] <- .0
+    
+    t1/2+t2/2
+  })
+
+
+psi_1 <- sapply(
+  1:n_t, 
+  function(i){
+    
+    hat_r_Y1 <- r_theta_Y[ix_D1]
+    hat_s_Y1 <- s_theta_Y[ix_D1,i]
+    
+    hat_s_X1 <- s_theta_X[ix_D1,i]
+    hat_r_X1 <- r_theta_X[ix_D1,i]
+      
+    t1 <- sqrt(hat_s_Y1/hat_r_Y1)
+    t1[c(hat_r_Y1)*dnorm(Y1, mu_g ,sd_g) < trm] <- .0
+    # t1[t1 > 1] <- 1
+    
+    t2 <- sqrt(hat_r_X1/hat_s_X1)
+    # t2[t2 > 1] <- 1
+    t2[c(hat_s_X1)*dnorm(X1[,i], mu_g ,sd_g) < trm] <- .0
+    
+    t1/2 + t2/2
+  })
+
+
+H_0 <- 2-2*psi_0
+H_1 <- 2-2*apply(psi_1, 2, mean)
+
+idx_hat_theta_1 <- which.min(H_1)
+
+T_H_i <- (
+  H_0 - H_0[,idx_hat_theta_1]
+  + delta_weight*array(
+    rnorm(prod(dim(H_0))),
+    dim=dim(H_0))
+  )
+
+T_H_bar <- apply(T_H_i,2,mean)
+
+hat_s2_p_delta <- apply(
+  sweep(T_H_i, 2, T_H_bar, '-')^2,
+  2, mean)
+
+bool_cs <- T_H_bar < qnorm(1-alpha_lev)*sqrt(hat_s2_p_delta/nrow(T_H_i))
+
+arr_CI_RUI_H_gk <- rbind(
+  apply(sel_theta[bool_cs,], 2, min),
+  apply(sel_theta[bool_cs,], 2, max))
+
+H_curve <- apply(rbind(H_0, 2-2*psi_1), 2, mean)
+arr_curve_RUI_H_gk <- H_curve
+
+```
+
+### Exploratory plotting of results
+
+```{r}
+
+df_h <- data.frame(
+  H = H_curve) %>% 
+  bind_cols(sel_theta) %>%
+  pivot_longer(!H, names_to = "param",
+               values_to = "param_value")
+
+## Plot some exploratory results
+# df_h %>% group_by(param, param_value) %>%
+#   summarize(H=min(H)) %>% ggplot() +
+#   geom_vline(data=data.frame(
+#     param= c("theta1", "theta2", "theta3", "theta4"), 
+#     param_value= theta_star[1:4]
+#   ), aes(xintercept = param_value), col='red', lwd=1.5) +
+#   geom_point(aes(x=param_value, y=H)) +
+#   facet_wrap(~param, scales = "free") +
+#   theme_bw() 
+
+df_H <- data.frame(H = arr_curve_RUI_H_gk) %>% 
+  bind_cols(sel_theta) 
+
+df_CS <- data.frame(rbind(
+  arr_CI_RUI_H_gk[,1], 
+  arr_CI_RUI_H_gk[,2], 
+  arr_CI_RUI_H_gk[,3], 
+  arr_CI_RUI_H_gk[,4]), 
+  parameter= c("location", "scale", 
+               "skewness", "kurtosis"), 
+  minimum= as.numeric(unlist(df_H %>% summarize(
+    theta1[which.min(H)], 
+    theta2[which.min(H)],
+    theta3[which.min(H)],
+    theta4[which.min(H)])))) %>%
+  rename(CI_low=X1, CI_up=X2)
+
+df_CS %>% 
+  ggplot() +
+  geom_vline(data=data.frame(
+    parameter= c("location", "scale",
+                 "skewness", "kurtosis"), 
+    value= theta_star[1:4]
+  ), aes(xintercept = value), col='red', lwd=1.5) +
+  geom_segment(
+    aes(x=CI_low, xend=CI_up, y=0, yend=0), 
+    lwd=1.5) +
+  geom_point(aes(x=minimum, y=0), size=2) +
+  theme_bw() + 
+  xlab(bquote(theta)) + 
+  geom_point(data= data.frame(
+    xmin=as.numeric(unlist(
+      sel_theta %>% summarize(
+        location=min(theta1), 
+        scale=min(theta2),
+        skewness=min(theta3),
+        kurtosis=max(theta4))))) %>% 
+      mutate(parameter=c(
+        "location", "scale", "skewness",
+        "kurtosis")), 
+  aes(x=xmin, y=0), col="white", alpha=0.0) + 
+  geom_point(data= data.frame(
+    xmax= as.numeric(unlist(
+      sel_theta %>% summarize(
+        location=max(theta1), 
+        scale=max(theta2),
+        skewness=max(theta3),
+        kurtosis=max(theta4))))) %>% 
+      mutate(parameter=c(
+        "location", "scale", "skewness","kurtosis")), 
+  aes(x=xmax, y=0), col="white", alpha=0.0) + 
+  facet_wrap(.~parameter, scales = "free_x") 
+
+```
+
+
+```{r}
+
+df_H <- data.frame(H = arr_curve_RUI_H_gk) %>% 
+  bind_cols(sel_theta) 
+
+df_CS <- df_CS_H  <- data.frame(rbind(
+  arr_CI_RUI_H_gk[,1], 
+  arr_CI_RUI_H_gk[,2], 
+  arr_CI_RUI_H_gk[,3], 
+  arr_CI_RUI_H_gk[,4]), 
+  parameter= c("location", "scale", "skewness", "kurtosis"), 
+  minimum= as.numeric(unlist(df_H %>% summarize(
+    theta1[which.min(H)], 
+    theta2[which.min(H)],
+    theta3[which.min(H)],
+    theta4[which.min(H)])))) %>%
+  rename(CI_low=X1, CI_up=X2)
+
+
+df_CS %>% 
+  ggplot() +
+  geom_vline(data=data.frame(
+    parameter= c("location", "scale", "skewness", "kurtosis"), 
+    value= theta_star[1:4]
+  ), aes(xintercept = value), col='red', lwd=1.5) +
+  geom_segment(
+    aes(x=CI_low, xend=CI_up, y=0, yend=0), 
+    lwd=1.5) +
+  geom_point(aes(x=minimum, y=0), size=2) +
+  theme_bw() + 
+  xlab(bquote(theta)) + 
+  geom_point(data= data.frame(
+    xmin=as.numeric(unlist(
+      sel_theta %>% summarize(
+        location=min(theta1), 
+        scale=min(theta2),
+        skewness=min(theta3),
+        kurtosis=min(theta4))))) %>% 
+      mutate(parameter=c(
+        "location", "scale", "skewness", "kurtosis")), 
+  aes(x=xmin, y=0), col="white", alpha=0.0) + 
+  geom_point(data= data.frame(
+    xmax= as.numeric(unlist(
+      sel_theta %>% summarize(
+        location=max(theta1), 
+        scale=max(theta2),
+        skewness=max(theta3),
+        kurtosis=max(theta4))))) %>% 
+      mutate(parameter=c(
+        "location", "scale", "skewness", "kurtosis")), 
+  aes(x=xmax, y=0), col="white", alpha=0.0) + 
+  facet_wrap(.~parameter, scales = "free_x") 
+
+df_h_res <- sel_theta %>% 
+  mutate(
+  H=arr_curve_RUI_H_gk
+) %>% pivot_longer(
+  !H, 
+  names_to = "parameter",
+  values_to = "param_value")
+
+g_h <- df_h_res %>% group_by(
+  parameter, param_value) %>% 
+  summarize(H=min(H)) %>%
+  mutate(parameter=recode(
+    parameter,
+    "theta1" = "location",
+    "theta2" = "scale",
+    "theta3" = "skewness",
+    "theta4" = "kurtosis")) %>%
+  ggplot() +
+  geom_vline(data=data.frame(
+    parameter= c("location", "scale", "skewness","kurtosis"), 
+    value= theta_star[1:4]
+  ), aes(xintercept = value), 
+  col='indianred1', lwd=1.25) +
+  geom_segment(
+    data=df_CS %>% left_join(
+      by="parameter",
+      df_h_res %>%
+        mutate(parameter=recode(
+        parameter,
+        "theta1" = "location",
+        "theta2" = "scale",
+        "theta3" = "skewness",
+        "theta4" = "kurtosis")) %>% 
+      group_by(parameter) %>%
+        summarize(min_H=min(H))
+    ),
+    aes(x=CI_low-.15, xend=CI_up+.15, 
+        y=min_H, yend=min_H), 
+    lwd=2, col='royalblue3') +
+  geom_point(aes(
+    x=param_value, y=H), size=3) +
+  geom_line(aes(
+    x=param_value, y=H), linewidth=1) +
+  geom_point(
+    data=df_CS  %>% left_join(
+      by="parameter",
+      df_h_res %>%
+        mutate(parameter=recode(
+        parameter,
+        "theta1" = "location",
+        "theta2" = "scale",
+        "theta3" = "skewness",
+        "theta4" = "kurtosis")) %>% group_by(parameter) %>%
+        summarize(min_H=min(H))
+    ),
+    aes(x=minimum, y=min_H), pch=23,
+      size=6, fill=alpha('gray85', .25),  col='gray5', stroke=1.) +
+  facet_wrap(~factor(
+    parameter, levels = c(
+      "location", "scale", 
+      "skewness","kurtosis")), scales = "free_x", nrow = 1) +
+  theme_bw() + xlab("") +  ylab(bquote(H^2~"("~p[theta]~","~p~")")) +
+  scale_y_continuous(labels = ~ sprintf(fmt = "%0.1e", .)) + 
+  theme(axis.text.y=element_text(margin=ggplot2::margin(r=2)), 
+        strip.background = element_rect(
+          color="black", fill="whitesmoke", size=1., linetype="solid"), 
+        strip.text = element_text(face='bold', size=10)) 
+
+g_h
+
+
+g_h_wo_CS <- df_h_res %>% group_by(
+  parameter, param_value) %>% 
+  summarize(H=min(H)) %>%
+  mutate(parameter=recode(
+    parameter,
+    "theta1" = "location",
+    "theta2" = "scale",
+    "theta3" = "skewness",
+    "theta4" = "kurtosis")) %>%
+  ggplot() +
+  geom_point(aes(
+    x=param_value, y=H), size=6) +
+  geom_line(aes(
+    x=param_value, y=H), linewidth=2) +
+  # ylim(-0.1, .2) +
+  geom_vline(data=data.frame(
+    parameter= c("location", "scale", "skewness","kurtosis"), 
+    value= theta_star[1:4]
+  ), aes(xintercept = value), 
+  col='red', lwd=2) +
+  geom_point(
+    data=df_CS  %>% left_join(
+      by="parameter",
+      df_h_res %>%
+        mutate(parameter=recode(
+        parameter,
+        "theta1" = "location",
+        "theta2" = "scale",
+        "theta3" = "skewness",
+        "theta4" = "kurtosis")) %>% group_by(parameter) %>%
+        summarize(min_H=min(H)/1.25)
+    ),
+    aes(x=minimum, y=min_H), size=14, pch=18,
+    col='royalblue1') +
+  facet_wrap(~factor(
+    parameter, levels = c(
+      "location", "scale", 
+      "skewness","kurtosis")), scales = "free_x", nrow = 1) +
+  theme_bw() + xlab("") + ylab(bquote(H(p, p[theta])^2)) +
+  scale_y_continuous(labels = ~ sprintf(fmt = "%0.1e", .)) + 
+  theme(axis.text.y=element_text(margin=ggplot2::margin(r=2)), 
+        text = element_text(size=20), 
+        axis.title=element_text(size=25),
+        strip.background = element_rect(
+          color="black", fill="whitesmoke", size=1., linetype="solid"), 
+        strip.text = element_text(face='bold', size=20)) #+
+  # ylim(0, 1)
+g_h_wo_CS
+
+```
+
+# MMD
+## Inference
+### Relative fit confidence sets
+
+```{r}
+
+set.seed(123)
+
+arr_CI_RUI_MMD_gk <- array(
+  dim=c(n_par, 2))
+
+arr_curve_RUI_MMD_gk <- array(dim=c(n_theta_used))
+
+bandwidth_val <- .1#median(cdist(mat_Y_obs,mat_Y_obs))#median heuristic for bandwidth selection
+
+# Sample splitting in D0 and D1 for relative fit sets
+Y0 <- mat_Y_obs[1:(n%/%2)]
+X0 <- t(Y_theta_sim)[,1:(n%/%2)]
+
+Y1 <- mat_Y_obs[(n%/%2+1):n]
+X1 <- t(Y_theta_sim)[,(n%/%2+1):n]
+
+mmd_0 <- sapply(
+  1:n_theta_used, 
+  function(i){
+    crossMMD2_matrix(
+      X0[i,], Y0, bandwidth_val)
+  })
+
+mmd_1 <- sapply(
+  1:n_theta_used, 
+  function(i){
+    crossMMD2(X1[i,], Y1, bandwidth_val)
+  })
+
+idx_hat_theta_1 <- which.min(mmd_1)
+
+T_i <- (
+  mmd_0 - mmd_0[,idx_hat_theta_1] 
+  + delta_weight*array(
+    rnorm(prod(dim(mmd_0))),
+    dim=dim(mmd_0))
+  )
+
+T_bar <- apply(T_i, 2, mean)
+
+hat_s2_p_delta <- apply(
+  sweep(T_i, 2, T_bar, '-')^2,
+  2, mean)
+  
+bool_cs <- T_bar < qnorm(1-alpha_lev)*sqrt(hat_s2_p_delta/nrow(T_i))
+
+arr_CI_RUI_MMD_gk <- rbind(
+  apply(sel_theta[bool_cs,], 2, min), 
+  apply(sel_theta[bool_cs,], 2, max))
+  
+arr_curve_RUI_MMD_gk <- mmd_1
+
+```
+
+
+```{r}
+
+df_mmd0 <- data.frame(
+  mmd = arr_curve_RUI_MMD_gk) %>% 
+  bind_cols(sel_theta) 
+
+df_CS_MMD <- data.frame(rbind(
+  arr_CI_RUI_MMD_gk[,1], 
+  arr_CI_RUI_MMD_gk[,2], 
+  arr_CI_RUI_MMD_gk[,3],
+  arr_CI_RUI_MMD_gk[,4]), 
+  parameter= c("location", "scale", "skewness", "kurtosis"), 
+  minimum= as.numeric(unlist(df_mmd0 %>% summarize(
+    theta1[which.min(mmd)], 
+    theta2[which.min(mmd)],
+    theta3[which.min(mmd)],
+    theta4[which.min(mmd)])))) %>%
+  rename(CI_low=X1, CI_up=X2)
+
+g_mmd <- df_CS_MMD %>% 
+  ggplot() +
+  geom_vline(data=data.frame(
+    parameter= c("location", "scale", "skewness", "kurtosis"), 
+    value= theta_star[1:4]
+  ), aes(xintercept = value), col='red', lwd=1.5) +
+  geom_segment(aes(x=CI_low, xend=CI_up, y=0, yend=0), 
+               lwd=1.5) +
+  geom_point(aes(x=minimum, y=0), size=2) +
+  theme_bw() + 
+  xlab(bquote(theta)) + 
+  geom_point(data= data.frame(
+    xmin=as.numeric(unlist(
+      sel_theta %>% summarize(
+        location=min(theta1), 
+        scale=min(theta2),
+        skewness=min(theta3),
+        kurtosis=min(theta4))))) %>% 
+      mutate(parameter=c("location", "scale", "skewness", "kurtosis")), 
+  aes(x=xmin, y=0), col="white", alpha=0.0) + 
+  geom_point(data= data.frame(
+    xmax= as.numeric(unlist(
+      sel_theta %>% summarize(
+        location=max(theta1), 
+        scale=max(theta2),
+        skewness=max(theta3),
+        kurtosis=min(theta4))))) %>% 
+      mutate(parameter=c("location", "scale", "skewness", "kurtosis")), 
+  aes(x=xmax, y=0), col="white", alpha=0.0) + 
+  facet_wrap(.~parameter, scales = "free_x") 
+
+g_mmd
+
+```
+
+### Exploratory plotting of results
+
+```{r}
+
+df_mmd_res <- df_mmd0 %>% pivot_longer(
+  !mmd, 
+  names_to = "parameter",
+  values_to = "param_value")
+
+g_mmd <- df_mmd_res %>% group_by(
+  parameter, param_value) %>% 
+  # filter(
+  #    <= .2) %>%
+  summarize(mmd=min(mmd, na.rm = T)) %>%
+  mutate(parameter=recode(
+    parameter,
+    "theta1" = "location",
+    "theta2" = "scale",
+    "theta3" = "skewness", 
+    "theta4" = "kurtosis")) %>%
+  ggplot() +
+  geom_vline(data=data.frame(
+    parameter= c("location", "scale", "skewness","kurtosis"), 
+    value= theta_star[1:4]
+  ), aes(xintercept = value), 
+  col='indianred1', lwd=1.25) +
+  geom_segment(
+    data=df_CS_MMD %>% left_join(
+      by="parameter",
+      df_mmd_res %>%
+        mutate(parameter=recode(
+        parameter,
+        "theta1" = "location",
+        "theta2" = "scale",
+        "theta3" = "skewness",
+        "theta4" = "kurtosis")) %>% 
+      group_by(parameter) %>%
+        summarize(min_mmd=min(mmd))#min(mmd)-1)
+    ),
+    aes(x=CI_low-.15, xend=CI_up+.15, 
+        y=min_mmd, yend=min_mmd), 
+    lwd=2, col='royalblue3') +
+  geom_point(aes(
+    x=param_value, y=mmd), size=3) +
+  geom_line(aes(
+    x=param_value, y=mmd), linewidth=1) +
+  geom_point(
+    data=df_CS_MMD  %>% left_join(
+      by="parameter",
+      df_mmd_res %>%
+        mutate(parameter=recode(
+        parameter,
+        "theta1" = "location",
+        "theta2" = "scale",
+        "theta3" = "skewness",
+        "theta4" = "kurtosis")) %>% group_by(parameter) %>%
+        summarize(min_mmd=min(mmd))
+    ),
+    aes(x=minimum, y=min_mmd), pch=23,
+      size=6, fill=alpha('gray85', .25),  col='gray5', stroke=1.) +
+  facet_wrap(~factor(parameter, levels=c(
+    "location", "scale", "skewness", "kurtosis")), 
+             scales = "free_x", nrow=1) +
+  theme_bw() + xlab("") + 
+  ylab(bquote(MMD^2~"("~p[theta]~","~ p~")")) +
+  scale_y_continuous(labels = ~ sprintf(fmt = "%0.1e", .)
+                     ) +
+  theme(strip.background = element_rect(
+          color="black", fill="whitesmoke", size=1., linetype="solid"), 
+        strip.text = element_text(face='bold', size=10)#, 
+        )
+g_mmd
+
+g_mmd_wo_CS <- df_mmd_res %>% group_by(
+  parameter, param_value) %>% 
+  # filter(
+  #    <= .2) %>%
+  summarize(mmd=min(mmd, na.rm = T)) %>%
+  mutate(parameter=recode(
+    parameter,
+    "theta1" = "location",
+    "theta2" = "scale",
+    "theta3" = "skewness", 
+    "theta4" = "kurtosis")) %>%
+  ggplot() +
+  geom_vline(data=data.frame(
+    parameter= c("location", "scale", "skewness","kurtosis"), 
+    value= theta_star[1:4]
+  ), aes(xintercept = value), 
+  col='indianred1', lwd=1.25) +
+  geom_point(aes(
+    x=param_value, y=mmd), size=6) +
+  geom_line(aes(
+    x=param_value, y=mmd), linewidth=3) +
+  geom_point(
+    data=df_CS_MMD  %>% left_join(
+      by="parameter",
+      df_mmd_res %>%
+        mutate(parameter=recode(
+        parameter,
+        "theta1" = "location",
+        "theta2" = "scale",
+        "theta3" = "skewness",
+        "theta4" = "kurtosis")) %>% group_by(parameter) %>%
+        summarize(min_mmd=min(mmd))
+    ),
+    aes(x=minimum, y=min_mmd), size=10, pch=23,
+      size=4, fill=alpha('gray85', .2),  col='gray5', stroke=1.) +
+  facet_wrap(~factor(parameter, levels=c(
+    "location", "scale", "skewness", "kurtosis")), 
+             scales = "free_x", nrow=1) +
+  theme_bw() + xlab("") + 
+  ylab(bquote(MMD^2~"("~p~","~ p[theta]~")")) +
+  scale_y_continuous(labels = ~ sprintf(fmt = "%0.1e", .)) +
+  theme(strip.background = element_rect(
+          color="black", fill="whitesmoke", size=.5, linetype="solid"), 
+        strip.text = element_text(face='bold', size=10))
+
+g_mmd_wo_CS
+
+```
+
+
+```{r}
+
+# Exploratory grid of plots
+gridExtra::grid.arrange(
+  g_l2, g_h, 
+  g_mmd, ncol=1)
+
+```
+
+# Final plots discrepancies-based inference
+## MMD
+
+```{r}
+
+g_mmd <- df_mmd_res %>% group_by(
+  parameter, param_value) %>% 
+  summarize(mmd=min(mmd, na.rm = T)) %>%
+  mutate(parameter=recode(
+    parameter,
+    "theta1" = "location",
+    "theta2" = "scale",
+    "theta3" = "skewness", 
+    "theta4" = "kurtosis")) %>%
+  ggplot() +
+  geom_vline(data=data.frame(
+    parameter= c("location", "scale", "skewness","kurtosis"), 
+    value= theta_star[1:4]
+  ), aes(xintercept = value), 
+  col='indianred1', lwd=1.25) +
+  # ylim(-0.1, .2) ++
+  geom_segment(
+    data=df_CS_MMD %>% left_join(
+      by="parameter",
+      df_mmd_res %>%
+        mutate(parameter=recode(
+        parameter,
+        "theta1" = "location",
+        "theta2" = "scale",
+        "theta3" = "skewness",
+        "theta4" = "kurtosis")) %>% 
+      group_by(parameter) %>%
+        summarize(min_mmd=min(mmd))#min(mmd)-1)
+    ),
+    aes(x=CI_low-.05, xend=CI_up+.05, 
+        y=min_mmd, yend=min_mmd), 
+    lwd=7, col='royalblue3') +
+  geom_point(aes(
+    x=param_value, y=mmd), size=3) +
+  geom_line(aes(
+    x=param_value, y=mmd), linewidth=1) +
+  geom_point(
+    data=df_CS_MMD  %>% left_join(
+      by="parameter",
+      df_mmd_res %>%
+        mutate(parameter=recode(
+        parameter,
+        "theta1" = "location",
+        "theta2" = "scale",
+        "theta3" = "skewness",
+        "theta4" = "kurtosis")) %>% group_by(parameter) %>%
+        summarize(min_mmd=min(mmd))
+    ),
+    aes(x=minimum, y=min_mmd), pch=23,
+      size=2.5, fill=alpha('gray85', .1),  col='gold1', stroke=1.5) +
+  facet_wrap(~factor(parameter, levels=c(
+    "location", "scale", "skewness", "kurtosis")), 
+             scales = "free_x", nrow=1) +
+  theme_bw() + xlab("") + 
+  ylab(bquote(MMD^2~"("~p[theta]~","~ p~")")) +
+  scale_y_continuous(labels = ~ sprintf(fmt = "%0.1e", .)) +
+  theme(strip.background = element_rect(
+          color="black", fill="whitesmoke", size=.5, linetype="solid"), 
+        strip.text = element_text(face='bold', size=15))
+g_mmd
+
+```
+
+## Efficient L2
+
+```{r}
+
+df_L2 <- df_l2_res 
+df_CS <- df_CS_L2
+
+g_l2 <- df_l2_res %>% group_by(
+  parameter, param_value) %>% 
+  # filter(
+  #   H <= .2) %>%
+  summarize(L2=min(L2)) %>%
+  mutate(parameter=recode(
+    parameter,
+    "theta1" = "location",
+    "theta2" = "scale",
+    "theta3" = "skewness",
+    "theta4" = "kurtosis")) %>%
+  ggplot() +
+  geom_vline(data=data.frame(
+    parameter= c("location", "scale", "skewness","kurtosis"), 
+    value= theta_star[1:4]
+  ), aes(xintercept = value), 
+  col='indianred1', lwd=1.25) +
+  geom_segment(
+    data=df_CS %>% left_join(
+      by="parameter",
+      df_l2_res %>%
+        mutate(parameter=recode(
+        parameter,
+        "theta1" = "location",
+        "theta2" = "scale",
+        "theta3" = "skewness",
+        "theta4" = "kurtosis")) %>% 
+      group_by(parameter) %>%
+        summarize(min_L2=min(L2))
+    ),
+    aes(x=CI_low-.05, xend=CI_up+.05, 
+        y=min_L2, yend=min_L2), 
+    lwd=6, col='royalblue3') +
+  geom_point(aes(
+    x=param_value, y=L2), size=3) +
+  geom_line(aes(
+    x=param_value, y=L2), linewidth=1) +
+  geom_point(
+    data=df_CS  %>% left_join(
+      by="parameter",
+      df_l2_res %>%
+        mutate(parameter=recode(
+        parameter,
+        "theta1" = "location",
+        "theta2" = "scale",
+        "theta3" = "skewness",
+        "theta4" = "kurtosis")) %>% group_by(parameter) %>%
+        summarize(min_L2=min(L2))
+    ),
+    aes(x=minimum, y=min_L2), pch=23,
+      size=2.5, fill=alpha('gray85', .1),  col='gold1', stroke=1.5) +
+  facet_wrap(~factor(parameter, levels=c(
+    "location", "scale", "skewness", "kurtosis")), 
+             scales = "free_x", nrow=1) +
+  theme_bw() + xlab("") + 
+  ylab(bquote(L[2]~"("~p[theta]~","~ p~")"))+
+  scale_y_continuous(labels = ~ sprintf(fmt = "%0.1e", .)) + 
+  theme(axis.text.y=element_text(margin=ggplot2::margin(r=2)), 
+        strip.background = element_rect(
+          color="black", fill="whitesmoke", size=1., linetype="solid"), 
+        strip.text = element_text(face='bold', size=15)
+        )
+
+g_l2
+
+```
+
+## Hellinger
+
+```{r}
+
+df_CS <- df_CS_H
+
+g_h <- df_h_res %>% group_by(
+  parameter, param_value) %>% 
+  summarize(H=min(H)) %>%
+  mutate(parameter=recode(
+    parameter,
+    "theta1" = "location",
+    "theta2" = "scale",
+    "theta3" = "skewness",
+    "theta4" = "kurtosis")) %>%
+  ggplot() +
+  geom_vline(data=data.frame(
+    parameter= c("location", "scale", "skewness","kurtosis"), 
+    value= theta_star[1:4]
+  ), aes(xintercept = value), 
+  col='indianred1', lwd=1.25) +
+  geom_segment(
+    data=df_CS %>% left_join(
+      by="parameter",
+      df_h_res %>%
+        mutate(parameter=recode(
+        parameter,
+        "theta1" = "location",
+        "theta2" = "scale",
+        "theta3" = "skewness",
+        "theta4" = "kurtosis")) %>% 
+      group_by(parameter) %>%
+        summarize(min_H=min(H))
+    ),
+    aes(x=CI_low-.05, xend=CI_up+.05, 
+        y=min_H, yend=min_H), 
+    lwd=6, col='royalblue3') +
+  geom_point(aes(
+    x=param_value, y=H), size=3) +
+  geom_line(aes(
+    x=param_value, y=H), linewidth=1) +
+  geom_point(
+    data=df_CS  %>% left_join(
+      by="parameter",
+      df_h_res %>%
+        mutate(parameter=recode(
+        parameter,
+        "theta1" = "location",
+        "theta2" = "scale",
+        "theta3" = "skewness",
+        "theta4" = "kurtosis")) %>% group_by(parameter) %>%
+        summarize(min_H=min(H))
+    ),
+    aes(x=minimum, y=min_H), pch=23,
+      size=2.5, fill=alpha('gray85', .1),  col='gold1', stroke=1.5) +
+  facet_wrap(~factor(parameter, levels=c(
+    "location", "scale", "skewness", "kurtosis")), 
+             scales = "free_x", nrow=1) +
+  # geom_hline(yintercept = 0, col='gray') +
+  theme_bw() + xlab("") + 
+  ylab(bquote(H^2~"("~p[theta]~","~ p~")"))+
+  scale_y_continuous(labels = ~ sprintf(fmt = "%0.1e", .)) + 
+  theme(axis.text.y=element_text(margin=ggplot2::margin(r=2)), 
+        strip.background = element_rect(
+          color="black", fill="whitesmoke", size=1., linetype="solid"), 
+        strip.text = element_text(face='bold', size=15)
+        ) 
+
+g_h
+
+```
